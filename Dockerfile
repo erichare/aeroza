@@ -15,7 +15,18 @@ FROM python:${PYTHON_VERSION}-slim-bookworm AS base
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    NUMEXPR_NUM_THREADS=1 \
+    VECLIB_MAXIMUM_THREADS=1 \
+    BLIS_NUM_THREADS=1
+
+# Honcho runs several Python processes in one Railway container. NumPy and
+# scientific wheels otherwise size a native thread pool from the host CPU
+# count in every process, which can exhaust the container's PID/thread budget
+# before the explicitly bounded tile workers get useful CPU time.
 
 # ---- builder ----
 FROM base AS builder

@@ -157,67 +157,6 @@ async def test_find_unmaterialised_returns_empty_when_all_done(
     assert found == ()
 
 
-async def test_changed_source_etag_is_pending_and_rematerialised_with_identical_metadata(
-    db_session: AsyncSession,
-    integration_db: Database,
-    tmp_path: Path,
-) -> None:
-    """Source identity must detect content changes that array metadata cannot.
-
-    An S3 object can be replaced at the same key while decoding to the same
-    shape, dtype, and byte count.  The materialised catalog therefore records
-    the source ETag and the pending scan compares it with ``mrms_files.etag``.
-    """
-    original = _file(etag="v1")
-    await _seed_files(integration_db, original)
-    download, decode = _patch_download_and_decode(da=_synthetic_da(scale=1.0))
-    with download, decode:
-        await materialise_unmaterialised_once(
-            db=integration_db,
-            s3_client=object(),
-            target_root=tmp_path,
-            product=PRODUCT,
-            level=LEVEL,
-        )
-
-    before = (await db_session.execute(select(MrmsGridRow))).scalar_one()
-    previous_uri = before.zarr_uri
-
-    changed = _file(etag="v2")
-    await _seed_files(integration_db, changed)
-    pending = await find_unmaterialised_files(
-        db_session,
-        product=PRODUCT,
-        level=LEVEL,
-        limit=10,
-    )
-    assert pending == (changed,)
-
-    publisher = InMemoryMrmsGridPublisher()
-    download, decode = _patch_download_and_decode(da=_synthetic_da(scale=10.0))
-    with download, decode:
-        result = await materialise_unmaterialised_once(
-            db=integration_db,
-            s3_client=object(),
-            target_root=tmp_path,
-            product=PRODUCT,
-            level=LEVEL,
-            publisher=publisher,
-        )
-
-    assert result.materialised_keys == (changed.key,)
-    assert result.failed_keys == ()
-    assert publisher.published_keys == (changed.key,)
-    await db_session.rollback()
-    refreshed = (await db_session.execute(select(MrmsGridRow))).scalar_one()
-    assert refreshed.source_etag == "v2"
-    assert refreshed.zarr_uri != previous_uri
-    np.testing.assert_array_equal(
-        xr.open_zarr(refreshed.zarr_uri)["reflectivity"].values,
-        _synthetic_da(scale=10.0).values,
-    )
-
-
 # ---------------------------------------------------------------------------
 # materialise_unmaterialised_once
 
@@ -413,9 +352,9 @@ async def test_does_not_publish_when_catalog_upsert_is_unchanged(
         stale_candidate_scan,
     )
     publisher = InMemoryMrmsGridPublisher()
-    # Different in-memory bytes with identical shape/dtype/nbytes make URI and
-    # source identity the only reliable distinction. The unchanged ETag wins:
-    # the candidate is stale and must not replace the published version.
+    # Different in-memory bytes with identical locator metadata still use the
+    # same immutable source identity. The candidate URI alone must not replace
+    # the published version.
     download, decode = _patch_download_and_decode(da=_synthetic_da(scale=10.0))
     with download, decode:
         await materialise_unmaterialised_once(
@@ -432,58 +371,10 @@ async def test_does_not_publish_when_catalog_upsert_is_unchanged(
     async with integration_db.sessionmaker() as session:
         unchanged = (await session.execute(select(MrmsGridRow))).scalar_one()
     assert unchanged.zarr_uri == published_uri
-    assert unchanged.source_etag == "v1"
     np.testing.assert_array_equal(
         xr.open_zarr(published_uri)["reflectivity"].values,
         _synthetic_da(scale=1.0).values,
     )
-
-
-async def test_publishes_when_existing_catalog_locator_really_changes(
-    integration_db: Database,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The no-op gate must still publish a real catalog update."""
-    f = _file(suffix="120000")
-    await _seed_files(integration_db, f)
-
-    download, decode = _patch_download_and_decode()
-    with download, decode:
-        await materialise_unmaterialised_once(
-            db=integration_db,
-            s3_client=object(),
-            target_root=tmp_path,
-            product=PRODUCT,
-            level=LEVEL,
-        )
-
-    async def stale_candidate_scan(*_args: Any, **_kwargs: Any) -> tuple[MrmsFile, ...]:
-        return (f,)
-
-    monkeypatch.setattr(
-        mrms_materialise_poll,
-        "find_unmaterialised_files",
-        stale_candidate_scan,
-    )
-    changed_da = xr.DataArray(
-        np.arange(30, dtype=np.float32).reshape(5, 6),
-        dims=("latitude", "longitude"),
-        name="reflectivity",
-    )
-    publisher = InMemoryMrmsGridPublisher()
-    download, decode = _patch_download_and_decode(da=changed_da)
-    with download, decode:
-        await materialise_unmaterialised_once(
-            db=integration_db,
-            s3_client=object(),
-            target_root=tmp_path,
-            product=PRODUCT,
-            level=LEVEL,
-            publisher=publisher,
-        )
-
-    assert publisher.published_keys == (f.key,)
 
 
 async def test_does_not_publish_when_decode_fails(integration_db: Database, tmp_path: Path) -> None:

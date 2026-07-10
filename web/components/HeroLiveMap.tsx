@@ -6,8 +6,11 @@ import { useCallback, useEffect, useState } from "react";
 
 import {
   type AlertFeatureCollection,
+  type LatestPrewarmedGrid,
   type Severity,
+  fetchLatestPrewarmedGrid,
   fetchMrmsGrids,
+  preferNewerPrewarmedGrid,
 } from "@/lib/api";
 
 // AlertsMap touches `window` at import time (MapLibre); same dynamic-import
@@ -46,6 +49,9 @@ export function HeroLiveMap() {
   const [alertCollection, setAlertCollection] =
     useState<AlertFeatureCollection | null>(null);
   const [latestGridAt, setLatestGridAt] = useState<Date | null>(null);
+  const [prewarmedGrid, setPrewarmedGrid] = useState<LatestPrewarmedGrid | null>(
+    null,
+  );
   const [now, setNow] = useState<Date>(() => new Date());
 
   // Re-anchor "now" once per `FRESHNESS_TICK_MS` so the "X ago" badge
@@ -53,6 +59,27 @@ export function HeroLiveMap() {
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), FRESHNESS_TICK_MS);
     return () => clearInterval(id);
+  }, []);
+
+  // Static R2 has no unkeyed live URL. Resolve the same completed-pyramid
+  // pointer as /map so the hero never falls back to the slow legacy API in
+  // production. The helper is a no-op in local development, where AlertsMap
+  // retains its on-demand live-source fallback.
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      const pointer = await fetchLatestPrewarmedGrid();
+      if (cancelled || pointer === null) return;
+      setPrewarmedGrid((current) =>
+        preferNewerPrewarmedGrid(current, pointer),
+      );
+    };
+    void load();
+    const id = setInterval(load, FRESHNESS_TICK_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
   }, []);
 
   // Pull the freshest MRMS grid so the overlay can quote a real
@@ -92,6 +119,7 @@ export function HeroLiveMap() {
       <AlertsMap
         initialBounds={HERO_BOUNDS}
         showRadar
+        radarFileKey={prewarmedGrid?.fileKey ?? null}
         hideLegend
         onLoaded={handleAlertsLoaded}
       />

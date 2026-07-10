@@ -22,14 +22,13 @@ import asyncio
 import os
 from typing import Final
 
-# Default parallelism. Picked for a single-vCPU Railway box: enough
-# concurrency to overlap S3/Zarr I/O with the next render's CPU work,
-# small enough that the GIL + numpy threads don't thrash. Override
-# via the ``AEROZA_TILE_RENDER_CONCURRENCY`` env var when scaling
-# vertically.
+# Default parallelism. Picked to overlap S3/Zarr I/O with the next render's
+# CPU work while keeping a bounded share of the current deployment's worker
+# budget. Override via ``AEROZA_TILE_RENDER_CONCURRENCY`` when scaling.
 DEFAULT_RENDER_CONCURRENCY: Final[int] = 4
 
 _render_semaphore: asyncio.Semaphore | None = None
+_render_concurrency: int | None = None
 
 
 def get_render_semaphore() -> asyncio.Semaphore:
@@ -39,16 +38,24 @@ def get_render_semaphore() -> asyncio.Semaphore:
     running event loop on first use rather than at import time —
     matters for tests that spin up an isolated loop per case.
     """
-    global _render_semaphore
+    global _render_concurrency, _render_semaphore
     if _render_semaphore is None:
-        _render_semaphore = asyncio.Semaphore(_concurrency_from_env())
+        _render_concurrency = _concurrency_from_env()
+        _render_semaphore = asyncio.Semaphore(_render_concurrency)
     return _render_semaphore
+
+
+def get_render_concurrency() -> int:
+    """Return the configured capacity of the shared render semaphore."""
+    get_render_semaphore()
+    return _render_concurrency or DEFAULT_RENDER_CONCURRENCY
 
 
 def set_render_semaphore(semaphore: asyncio.Semaphore) -> None:
     """Test seam — install a fresh semaphore (small N is typical)."""
-    global _render_semaphore
+    global _render_concurrency, _render_semaphore
     _render_semaphore = semaphore
+    _render_concurrency = max(1, int(getattr(semaphore, "_value", 1)))
 
 
 def _concurrency_from_env() -> int:
@@ -64,6 +71,7 @@ def _concurrency_from_env() -> int:
 
 __all__ = [
     "DEFAULT_RENDER_CONCURRENCY",
+    "get_render_concurrency",
     "get_render_semaphore",
     "set_render_semaphore",
 ]

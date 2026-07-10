@@ -169,8 +169,7 @@ def test_stages_zarr_in_unique_sibling_then_atomically_replaces(
     assert all(path.parent == logical_path.parent for path in staged_paths)
     assert all(path.parent == logical_path.parent for path in published_paths)
     assert all(
-        staged != published
-        for staged, published in zip(staged_paths, published_paths, strict=True)
+        staged != published for staged, published in zip(staged_paths, published_paths, strict=True)
     )
     assert replacements == list(zip(staged_paths, published_paths, strict=True))
     assert all(path.is_dir() for path in published_paths)

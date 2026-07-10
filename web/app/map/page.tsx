@@ -9,8 +9,10 @@ import {
   type LatestPrewarmedGrid,
   type MrmsGridItem,
   type Severity,
+  TILES_BASE,
   fetchLatestPrewarmedGrid,
   fetchMrmsGrids,
+  preferNewerPrewarmedGrid,
 } from "@/lib/api";
 import { StatusDot } from "@/components/StatusDot";
 import { TimelineScrubber, type TimelineTick } from "@/components/TimelineScrubber";
@@ -85,8 +87,8 @@ export default function MapPage() {
   // Newest grid whose full tile pyramid is published to R2 (the static-origin
   // ``latest.json`` pointer). Used to pin the live radar to a grid that's
   // guaranteed to be a CDN hit, instead of the freshest *materialised* grid
-  // whose tiles may still be mid-render. Null in local dev (no static origin)
-  // or before the first poll lands — callers fall back to the catalog grid.
+  // whose tiles may still be mid-render. Null in local dev (which retains the
+  // API fallback) or before the first static-origin poll lands.
   const [prewarmedGrid, setPrewarmedGrid] = useState<LatestPrewarmedGrid | null>(
     null,
   );
@@ -146,12 +148,15 @@ export default function MapPage() {
   // live radar to it never 404s. A failed/empty poll is left as-is (sticky)
   // rather than clearing the pin, so a transient blip doesn't blank the map.
   // No-op when the static origin is unset (fetchLatestPrewarmedGrid → null);
-  // the live pin then falls through to the newest catalog grid below.
+  // local development then falls through to the on-demand API below.
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
       const pointer = await fetchLatestPrewarmedGrid();
-      if (!cancelled && pointer) setPrewarmedGrid(pointer);
+      if (cancelled || pointer === null) return;
+      setPrewarmedGrid((current) =>
+        preferNewerPrewarmedGrid(current, pointer),
+      );
     };
     void load();
     const id = setInterval(load, 30_000);
@@ -164,13 +169,24 @@ export default function MapPage() {
   // Last-hour subset of recent grids — drives the auto-loop. Memoised
   // off ``liveAt`` so the cutoff slides forward at the same cadence as
   // the rest of the page; that way newly-arrived grids slot into the
-  // loop without a manual refresh.
+  // loop without a manual refresh. In static-origin mode, latest.json lists
+  // the exact completed keys: the prewarm worker deliberately coalesces its
+  // queue, so an older catalog timestamp does not prove that a skipped
+  // middle grid was ever rendered. The parser maps a legacy pointer without
+  // the list to its one known-safe ``fileKey``. Local development keeps the
+  // on-demand API fallback and can use every catalog grid.
   const loopGrids = useMemo<ReadonlyArray<MrmsGridItem>>(() => {
     const cutoff = liveAt.getTime() - LOOP_WINDOW_MS;
-    return recentGrids.filter(
-      (g) => new Date(g.validAt).getTime() >= cutoff,
+    const completedFileKeys = new Set(
+      prewarmedGrid?.completedFileKeys ?? [],
     );
-  }, [recentGrids, liveAt]);
+    return recentGrids.filter((g) => {
+      const validAt = new Date(g.validAt).getTime();
+      if (validAt < cutoff) return false;
+      if (TILES_BASE === null) return true;
+      return completedFileKeys.has(g.fileKey);
+    });
+  }, [recentGrids, liveAt, prewarmedGrid]);
 
   // Newest known grid — used as the radar pin when the loop is paused
   // or the user is viewing live. Pinning to a concrete fileKey instead
@@ -186,8 +202,10 @@ export default function MapPage() {
     // render window after a fresher grid materialises. It lags real time by
     // at most one render cycle — imperceptible for radar.
     if (prewarmedGrid) return prewarmedGrid.fileKey;
-    // Fallback (static origin unset, or pointer not yet polled): newest
-    // catalog grid, served via the on-demand route's R2 write-through.
+    // A static origin cannot serve an unkeyed or not-yet-prewarmed catalog
+    // grid. Leave radar unpinned until the completed pointer resolves.
+    if (TILES_BASE !== null) return null;
+    // Local-dev fallback: newest catalog grid through the on-demand API.
     if (recentGrids.length === 0) return null;
     return recentGrids[recentGrids.length - 1]?.fileKey ?? null;
   }, [prewarmedGrid, recentGrids]);
@@ -396,10 +414,9 @@ export default function MapPage() {
         <AlertsMap
           displayedAt={loopActive ? effectiveDisplayedAt : isLive ? null : displayedAt}
           // Loop frame wins (replay); else pin to latest known grid so
-          // live-mode tiles are immutable & cacheable. Falls through to
-          // ``null`` only on cold load before the first /v1/mrms/grids
-          // response — the AlertsMap's own cache-busting fallback handles
-          // that brief window.
+          // live-mode tiles are immutable & cacheable. Static mode leaves
+          // this null until latest.json supplies a completed key; local dev
+          // retains AlertsMap's cache-busted API fallback.
           radarFileKey={loopGrid?.fileKey ?? liveLatestFileKey ?? null}
           prefetchNextFileKey={nextLoopGrid?.fileKey ?? null}
           // Multi-source mode for the loop: pre-stage every frame as a

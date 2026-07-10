@@ -9,6 +9,7 @@ the alerts and file-catalog upserts use.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any, Final
 
 import structlog
@@ -32,6 +33,23 @@ _MUTABLE_COLUMNS: Final[tuple[str, ...]] = (
     "nbytes",
 )
 
+_SEMANTIC_COLUMNS: Final[tuple[str, ...]] = (
+    "variable",
+    "dims_json",
+    "shape_json",
+    "dtype",
+    "nbytes",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MrmsGridUpsertOutcome:
+    """Whether a grid upsert inserted a row and whether it changed the catalog."""
+
+    inserted: bool
+    changed: bool
+    persisted_locator: MrmsGridLocator | None = None
+
 
 async def upsert_mrms_grid(session: AsyncSession, locator: MrmsGridLocator) -> bool:
     """Upsert the row for ``locator``. Returns ``True`` if it was a fresh insert.
@@ -39,6 +57,20 @@ async def upsert_mrms_grid(session: AsyncSession, locator: MrmsGridLocator) -> b
     The session is **not** committed; the caller owns the transaction.
     No-op upserts (locator identical to the existing row) are filtered
     out by the ``WHERE`` clause and don't bump ``materialised_at``.
+    """
+    outcome = await upsert_mrms_grid_with_outcome(session, locator)
+    return outcome.inserted
+
+
+async def upsert_mrms_grid_with_outcome(
+    session: AsyncSession,
+    locator: MrmsGridLocator,
+) -> MrmsGridUpsertOutcome:
+    """Upsert ``locator`` and distinguish real updates from filtered no-ops.
+
+    ``upsert_mrms_grid`` retains its historical insert-only boolean contract.
+    Materialisation needs the extra ``changed`` bit so a racing second worker
+    does not publish a duplicate event after an identical upsert is filtered.
     """
     row = locator_to_row_dict(locator)
     insert_stmt = pg_insert(MrmsGridRow).values(row)
@@ -58,21 +90,31 @@ async def upsert_mrms_grid(session: AsyncSession, locator: MrmsGridLocator) -> b
     affected = result.first()
     if affected is None:
         # Existing row was unchanged — WHERE filtered the update.
+        existing = await session.get(MrmsGridRow, locator.file_key)
+        persisted = _row_to_locator(existing) if existing is not None else None
         log.debug("mrms.grids.upsert.noop", file_key=locator.file_key)
-        return False
+        return MrmsGridUpsertOutcome(
+            inserted=False,
+            changed=False,
+            persisted_locator=persisted,
+        )
+    inserted = bool(affected.inserted)
     log.info(
         "mrms.grids.upsert",
         file_key=locator.file_key,
-        inserted=bool(affected.inserted),
+        inserted=inserted,
         zarr_uri=locator.zarr_uri,
     )
-    return bool(affected.inserted)
+    return MrmsGridUpsertOutcome(inserted=inserted, changed=True)
 
 
 def _changed_predicate(stmt: Any) -> Any:
     excluded = stmt.excluded
     table = MrmsGridRow.__table__
-    return or_(*(table.c[col].is_distinct_from(excluded[col]) for col in _MUTABLE_COLUMNS))
+    # A unique Zarr URI is a publication candidate, not semantic identity.
+    # MRMS file keys are immutable object identities, so an identical decode
+    # must remain a no-op even though it was staged at a fresh versioned path.
+    return or_(*(table.c[col].is_distinct_from(excluded[col]) for col in _SEMANTIC_COLUMNS))
 
 
 async def find_unmaterialised_files(
@@ -82,17 +124,16 @@ async def find_unmaterialised_files(
     level: str,
     limit: int = 16,
 ) -> tuple[MrmsFile, ...]:
-    """Return MRMS catalog rows that have no matching ``mrms_grids`` row.
+    """Return MRMS catalog rows that have no matching grid.
 
     Ordered by ``valid_at`` descending so the most-recent files
     materialise first — matches the user-visible "what's the latest grid?"
     expectation when the worker is catching up after downtime.
 
-    The ``LEFT JOIN … WHERE g.file_key IS NULL`` shape is the canonical
-    "anti-join" for "rows in A without a match in B". For the catalog
-    sizes we expect (a few thousand rows per day per product) this is
-    perfectly serviceable; we don't need a partial index until backlog
-    grows much larger.
+    MRMS keys encode their timestamp and are treated as immutable source
+    identities. Same-key object replacement is intentionally unsupported until
+    the static tile namespace also carries a source version; otherwise a new
+    Zarr could incorrectly reuse year-immutable CDN URLs from the old bytes.
     """
     stmt = (
         select(MrmsFileRow)
@@ -132,3 +173,17 @@ def parse_dims_shape(row: MrmsGridRow) -> tuple[tuple[str, ...], tuple[int, ...]
     dims = json.loads(dims_raw) if isinstance(dims_raw, str) else dims_raw
     shape = json.loads(shape_raw) if isinstance(shape_raw, str) else shape_raw
     return tuple(str(d) for d in dims), tuple(int(s) for s in shape)
+
+
+def _row_to_locator(row: MrmsGridRow) -> MrmsGridLocator:
+    """Rehydrate the currently published locator after a filtered no-op."""
+    dims, shape = parse_dims_shape(row)
+    return MrmsGridLocator(
+        file_key=row.file_key,
+        zarr_uri=row.zarr_uri,
+        variable=row.variable,
+        dims=dims,
+        shape=shape,
+        dtype=row.dtype,
+        nbytes=row.nbytes,
+    )

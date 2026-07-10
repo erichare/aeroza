@@ -1,7 +1,7 @@
 """Cloudflare R2 client for the pre-rendered tile pyramid.
 
-The materialiser prewarm subscriber renders the full CONUS tile pyramid
-(z=2..8) for every newly-materialised MRMS grid and uploads each tile
+The materialiser prewarm subscriber renders the complete CONUS tile pyramid
+(z=0..6) for every newly-materialised MRMS grid and uploads each tile
 to R2 under ``{file_key}/{z}/{x}/{y}.{webp|png}``. The frontend then
 fetches tiles directly from a Cloudflare-CDN-fronted public URL on R2,
 which is unbounded-parallel, sub-100ms, and immortal-cacheable — the
@@ -82,8 +82,8 @@ POINTER_CACHE_CONTROL: Final[str] = "public, max-age=15"
 
 # Pagination cap for the list-then-delete pass in ``delete_grid``. R2's
 # ListObjectsV2 returns up to 1000 keys per call; we set the page size
-# to match. A CONUS grid pyramid at z=2..8 is ~680 tiles × 2 formats =
-# ~1360 keys, so most grids fit in two pages.
+# to match. The default z=0..6 WebP pyramid is 128 objects, so a grid
+# normally fits in one page even if extra formats are enabled.
 _LIST_PAGE_SIZE: Final[int] = 1000
 
 
@@ -147,6 +147,7 @@ class R2Client:
         valid_at: str,
         product: str,
         level: str,
+        completed_file_keys: Iterable[str] | None = None,
     ) -> None:
         """Publish the "latest fully-prewarmed grid" pointer at ``latest.json``.
 
@@ -154,17 +155,26 @@ class R2Client:
         uploaded, so the frontend can pin to a grid that's guaranteed to be
         in R2. Mirrors the ``/v1/mrms/latest`` JSON shape
         (``{fileKey, validAt, product, level}``) so the web client can reuse
-        its parsing. Short Cache-Control (not immutable) because it changes
-        every grid cycle.
+        its parsing. ``completedFileKeys`` is included when supplied by the
+        prewarm consumer; it is the exact manifest of animation frames whose
+        pyramids completed, so a coalesced middle event is never mistaken for
+        a renderable frame. Short Cache-Control (not immutable) because it
+        changes every grid cycle.
         """
-        body = json.dumps(
-            {
-                "fileKey": file_key,
-                "validAt": valid_at,
-                "product": product,
-                "level": level,
-            }
-        ).encode("utf-8")
+        payload: dict[str, Any] = {
+            "fileKey": file_key,
+            "validAt": valid_at,
+            "product": product,
+            "level": level,
+        }
+        if completed_file_keys is not None:
+            # Preserve completion order while eliminating duplicate redelivery
+            # entries. The high-water key itself must always be in the manifest.
+            completed = list(dict.fromkeys(key for key in completed_file_keys if key))
+            if file_key not in completed:
+                completed.append(file_key)
+            payload["completedFileKeys"] = completed
+        body = json.dumps(payload).encode("utf-8")
         await asyncio.to_thread(
             self._client.put_object,
             Bucket=self.bucket,
@@ -173,6 +183,54 @@ class R2Client:
             ContentType="application/json",
             CacheControl=POINTER_CACHE_CONTROL,
         )
+
+    async def get_latest_pointer(self) -> dict[str, Any] | None:
+        """Read and validate the existing ``latest.json`` pointer.
+
+        The prewarm worker uses this once at startup so a redeploy cannot move
+        the public high-water mark backward when an older queued event finishes
+        first. Legacy pointers without ``completedFileKeys`` are accepted: the
+        pointed-to grid is necessarily complete, so it becomes the one-entry
+        seed manifest.
+        """
+        try:
+            response = await asyncio.to_thread(
+                self._client.get_object,
+                Bucket=self.bucket,
+                Key=LATEST_POINTER_KEY,
+            )
+        except self._client.exceptions.ClientError as exc:
+            error_code = exc.response.get("Error", {}).get("Code", "")
+            if error_code in {"404", "NoSuchKey", "NotFound"}:
+                return None
+            raise
+
+        body = response.get("Body")
+        if body is None:
+            raise ValueError("latest pointer response has no Body")
+        if hasattr(body, "read"):
+            try:
+                raw = await asyncio.to_thread(body.read)
+            finally:
+                close = getattr(body, "close", None)
+                if callable(close):
+                    await asyncio.to_thread(close)
+        else:
+            raw = body
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("latest pointer payload must be a JSON object")
+        file_key = payload.get("fileKey")
+        if not isinstance(file_key, str) or not file_key:
+            raise ValueError("latest pointer payload has no fileKey")
+        completed = payload.get("completedFileKeys")
+        if completed is None:
+            payload["completedFileKeys"] = [file_key]
+        elif not isinstance(completed, list) or not all(
+            isinstance(key, str) and key for key in completed
+        ):
+            raise ValueError("latest pointer completedFileKeys must be a string array")
+        return payload
 
     async def object_exists(
         self,
@@ -211,9 +269,8 @@ class R2Client:
         the count of objects removed, for structured logging.
 
         Pages through ListObjectsV2 + DeleteObjects in 1000-key
-        chunks. A typical CONUS grid pyramid is ~1.4k keys (z=2..8 ×
-        ~680 tiles × 1-2 formats), so this completes in 1-2 round
-        trips.
+        chunks. The default CONUS grid pyramid is 128 keys (z=0..6 ×
+        WebP), so this normally completes in one list/delete round trip.
         """
         deleted = 0
         continuation: str | None = None

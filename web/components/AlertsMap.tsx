@@ -7,12 +7,13 @@ import maplibregl, {
   type MapMouseEvent,
 } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   type AlertFeature,
   type AlertFeatureCollection,
   type Severity,
+  TILES_BASE,
   buildLiveRadarTileUrlTemplate,
   buildRadarTileUrlTemplate,
   fetchAlerts,
@@ -40,27 +41,15 @@ const RADAR_FRAME_LAYER_PREFIX = "mrms-radar-frame-layer:";
 // (200 ms) — anything longer would have the previous frame still
 // fading out as the next one tried to fade in, which reads as ghosting.
 const RADAR_FRAME_FADE_MS = 180;
-// Highest zoom level the radar source asks MapLibre to fetch for.
-// MRMS native cell size is ~1km so the *data* doesn't carry new
-// signal past z=8, but two cosmetic levers do measurably improve
-// the high-zoom look:
-//
-//   1. Server-side Gaussian smoothing (``aeroza/tiles/raster.py``)
-//      softens cell boundaries at every zoom — the storm's edge
-//      looks like a gradient instead of a stair-step.
-//   2. Fetching z=9/z=10 tiles directly instead of letting MapLibre
-//      GPU-stretch a z=8 tile gives bilinear-from-source pixels
-//      rather than bilinear-of-rasterised-bitmap pixels — visibly
-//      cleaner gradients at deep zoom.
-//
-// The R2 prewarm still only fills z=2..8 by default (storage cost
-// math: z=9 is 4x more tiles than z=8, z=10 is 16x — punting these
-// to the on-demand write-through path bounds the bucket footprint
-// by user behaviour, not total coverage). Bypass-cache on
-// tiles.aeroza.app means a fresh-fileKey + first deep-zoom user
-// gets a few seconds of 404→write-through→200 churn; subsequent
-// requests are R2 hits forever.
-const RADAR_MAX_ZOOM = 10;
+// Give a valid frame enough time to finish on a cold edge before retrying.
+// The previous frame remains painted throughout every attempt.
+const RADAR_FRAME_LOAD_TIMEOUT_MS = 5_000;
+const RADAR_FRAME_MAX_TIMEOUT_RETRIES = 2;
+// R2 publishes a complete CONUS pyramid through z=6. Advertising that
+// exact source contract makes MapLibre overzoom the existing z6 tiles at
+// deeper camera zooms instead of issuing deterministic 404s for z7+.
+const RADAR_MAX_ZOOM = 6;
+const RADAR_BOUNDS: [number, number, number, number] = [-125, 24, -66, 50];
 // Only prefetch a small center-biased subset of the next frame. MapLibre
 // will still request every visible tile once the frame becomes visible;
 // this lookahead is just a latency hint, not a second full tile loader.
@@ -75,6 +64,34 @@ function frameLayerId(fileKey: string): string {
   return RADAR_FRAME_LAYER_PREFIX + fileKey;
 }
 
+interface RadarTileEvent {
+  sourceId?: string;
+  tile?: { tileID?: { key?: string | number } };
+  coord?: { key?: string | number };
+}
+
+interface FrameTileLoadState {
+  requested: Set<string>;
+  loaded: Set<string>;
+}
+
+interface FrameSwapRetry {
+  targetKey: string;
+  previousKey: string;
+  attempt: number;
+  requiredTileKeys: ReadonlyArray<string>;
+}
+
+function frameKeyFromSourceId(sourceId: string | undefined): string | null {
+  if (!sourceId?.startsWith(RADAR_FRAME_SOURCE_PREFIX)) return null;
+  return sourceId.slice(RADAR_FRAME_SOURCE_PREFIX.length);
+}
+
+function tileKeyFromEvent(event: RadarTileEvent): string | null {
+  const key = event.coord?.key ?? event.tile?.tileID?.key;
+  return key === undefined ? null : String(key);
+}
+
 function setLayerVisibility(
   map: MapLibreMap,
   layerId: string,
@@ -84,6 +101,15 @@ function setLayerVisibility(
   const next = visible ? "visible" : "none";
   if (map.getLayoutProperty(layerId, "visibility") === next) return;
   map.setLayoutProperty(layerId, "visibility", next);
+}
+
+function setLayerOpacity(
+  map: MapLibreMap,
+  layerId: string,
+  opacity: number,
+): void {
+  if (!map.getLayer(layerId)) return;
+  map.setPaintProperty(layerId, "raster-opacity", opacity);
 }
 
 // Insert radar layer just below the alert polygons so alerts stay on top
@@ -245,7 +271,7 @@ interface AlertsMapProps {
   onLoaded?: (collection: AlertFeatureCollection) => void;
 }
 
-const DEFAULT_BOUNDS: [number, number, number, number] = [-125, 24, -66, 50];
+const DEFAULT_BOUNDS = RADAR_BOUNDS;
 
 /**
  * Was the alert active at `asOf`?
@@ -284,6 +310,9 @@ export function AlertsMap({
   const [selected, setSelected] = useState<AlertFeature | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  const [frameSwapRetry, setFrameSwapRetry] =
+    useState<FrameSwapRetry | null>(null);
+  const [frameViewportRevision, setFrameViewportRevision] = useState(0);
   // Cache the most recent fetch so re-filtering on `displayedAt` change
   // doesn't trigger a network round trip.
   const lastCollectionRef = useRef<AlertFeatureCollection | null>(null);
@@ -298,6 +327,28 @@ export function AlertsMap({
   // loads. This avoids the "blank frame, then tiles pop back in" effect
   // without prefetching every frame in the loop up front.
   const visibleFrameKeyRef = useRef<string | null>(null);
+  const radarTargetKeyRef = useRef<string | null>(radarFileKey);
+  radarTargetKeyRef.current = radarFileKey;
+  const viewportMovingRef = useRef(false);
+  // A frame is safe to promote only after every tile MapLibre requested for
+  // its visible viewport decoded successfully. MapLibre treats 404 tiles as
+  // settled and still reaches idle, so source-loaded/idle alone cannot
+  // distinguish a complete frame from a checkerboard of missing tiles.
+  const frameTileLoadStatesRef = useRef<Map<string, FrameTileLoadState>>(
+    new Map(),
+  );
+  // One loading bit shared by map events and frame-swap rollback. Keeping
+  // the dedupe state in a ref prevents a timeout rollback from notifying the
+  // parent without also resetting the value future dataloading events read.
+  const radarLoadingRef = useRef(false);
+  const setRadarLoading = useCallback(
+    (loading: boolean): void => {
+      if (radarLoadingRef.current === loading) return;
+      radarLoadingRef.current = loading;
+      onRadarLoadingChange?.(loading);
+    },
+    [onRadarLoadingChange],
+  );
   // De-dupe next-frame prefetches. Completed URLs are remembered with a
   // small FIFO cap; in-flight URLs are tracked separately so effect
   // reruns don't duplicate requests before the browser resolves them.
@@ -361,66 +412,41 @@ export function AlertsMap({
       // radar and alert fills.
       const beforeLabels = firstSymbolLayerId(map);
 
-      // Radar source/layer — sits below alert polygons so a severe-storm
-      // alert always paints on top of the reflectivity blob it covers.
-      // Cache-bust query (`?_=ts`) is what we mutate on the refresh tick
-      // to fetch fresher tiles without recreating the source. When
-      // `radarFileKey` is set, we pin to a specific historical grid via
-      // the `fileKey` query param and the refresh tick becomes a no-op.
-      //
-      // ``maxzoom`` mirrors ``aeroza.query.v1.mrms._TILE_MAX_ZOOM`` —
-      // requesting deeper than that 422s on the API. Telling MapLibre
-      // the source pyramid only goes to z=10 makes it overzoom z=10
-      // tiles cleanly past that point instead of hammering the server
-      // with rejected requests and falling back to the failed-fetch
-      // upscaler (which was the visible "blurry mush" on deep zoom).
-      map.addSource(RADAR_SOURCE_ID, {
-        type: "raster",
-        tiles: [buildRadarTileUrl(radarFileKey)],
-        tileSize: 256,
-        minzoom: 0,
-        maxzoom: RADAR_MAX_ZOOM,
-        attribution: "MRMS · NOAA / NSSL",
-      });
-      map.addLayer(
-        {
-          id: RADAR_LAYER_ID,
+      // The cache-busted live source is strictly the local-dev/API fallback.
+      // A configured static origin has no unkeyed "live" object, so adding
+      // this source while latest.json is unresolved would immediately fan
+      // out requests to an unrelated legacy endpoint.
+      if (TILES_BASE === null) {
+        map.addSource(RADAR_SOURCE_ID, {
           type: "raster",
-          source: RADAR_SOURCE_ID,
-          // Only visible at create time when there's no pinned fileKey
-          // — pinned mode is now handled by per-frame sources (see
-          // ``effectiveFrames``), and the layer-toggle effect will
-          // keep this layer hidden whenever those are in play.
-          // Avoids a cold-start flash where the legacy source's tiles
-          // would briefly appear before the frame source took over.
-          layout: {
-            visibility:
-              showRadar && radarFileKey === null ? "visible" : "none",
+          tiles: [buildRadarTileUrl(radarFileKey)],
+          tileSize: 256,
+          minzoom: 0,
+          maxzoom: RADAR_MAX_ZOOM,
+          bounds: RADAR_BOUNDS,
+          attribution: "MRMS · NOAA / NSSL",
+        });
+        map.addLayer(
+          {
+            id: RADAR_LAYER_ID,
+            type: "raster",
+            source: RADAR_SOURCE_ID,
+            // Pinned mode is handled by per-frame sources below. Keeping the
+            // local fallback layer hidden preserves pinned→live transitions
+            // without issuing any hidden-source tile requests.
+            layout: {
+              visibility:
+                showRadar && radarFileKey === null ? "visible" : "none",
+            },
+            paint: {
+              "raster-opacity": 0.78,
+              "raster-resampling": "linear",
+              "raster-fade-duration": radarFileKey === null ? 200 : 700,
+            },
           },
-          paint: {
-            // Slightly more transparent than before so the new state-border
-            // layer reads through light precip without losing the storm's
-            // signal in the dense core.
-            "raster-opacity": 0.78,
-            // Linear instead of nearest at the GL stage smooths the
-            // remaining cell→pixel boundaries the server bilinear sampler
-            // doesn't reach (e.g. when MapLibre is upscaling between zoom
-            // levels mid-pinch).
-            "raster-resampling": "linear",
-            // Fade duration is a function of mode. In live mode (no
-            // radarFileKey) we fade quickly because each tile-URL swap is a
-            // refresh, not a logical step in time. In pinned mode (the
-            // /replay scrubber) we fade much longer so the eye reads
-            // consecutive frames as continuous motion rather than discrete
-            // jumps. 700ms was chosen against the 800ms-hold of the slowest
-            // playback speed — the fade fits within the hold but only
-            // barely, so the next frame is already ramping in by the time
-            // the previous fully clears.
-            "raster-fade-duration": radarFileKey === null ? 200 : 700,
-          },
-        },
-        beforeLabels,
-      );
+          beforeLabels,
+        );
+      }
 
       // US state boundaries — fetched once, shared across map instances
       // via the in-module promise cache. We add the source and layer
@@ -574,6 +600,8 @@ export function AlertsMap({
         // can warm the new viewport honestly.
         visibleFrameKeyRef.current = null;
         // eslint-disable-next-line react-hooks/exhaustive-deps
+        frameTileLoadStatesRef.current.clear();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
         prefetchedTileUrlsRef.current.clear();
         // eslint-disable-next-line react-hooks/exhaustive-deps
         prefetchInFlightUrlsRef.current.clear();
@@ -670,15 +698,7 @@ export function AlertsMap({
   // actually flips, so the parent isn't spammed.
   useEffect(() => {
     if (!ready || !mapRef.current) return;
-    if (!onRadarLoadingChange) return;
     const map = mapRef.current;
-    let loading = false;
-
-    const setLoading = (next: boolean) => {
-      if (loading === next) return;
-      loading = next;
-      onRadarLoadingChange(next);
-    };
 
     const handleDataLoading = (event: { sourceId?: string }) => {
       // Match either the legacy single source or any per-frame source
@@ -688,9 +708,9 @@ export function AlertsMap({
       if (id !== RADAR_SOURCE_ID && !id.startsWith(RADAR_FRAME_SOURCE_PREFIX)) {
         return;
       }
-      setLoading(true);
+      setRadarLoading(true);
     };
-    const handleIdle = () => setLoading(false);
+    const handleIdle = () => setRadarLoading(false);
 
     map.on("dataloading", handleDataLoading);
     map.on("idle", handleIdle);
@@ -698,7 +718,7 @@ export function AlertsMap({
       map.off("dataloading", handleDataLoading);
       map.off("idle", handleIdle);
     };
-  }, [ready, onRadarLoadingChange]);
+  }, [ready, setRadarLoading]);
 
   // Legacy single-source live mode — only reachable when ``TILES_BASE``
   // is unset and no fileKey has resolved yet (cold load before
@@ -711,6 +731,7 @@ export function AlertsMap({
   // avoids the ``setTiles()`` cache-reset that would otherwise blank
   // the radar for ~30-50s on every grid swap.
   useEffect(() => {
+    if (TILES_BASE !== null) return;
     if (!ready || !showRadar) return;
     if ((effectiveFrames?.length ?? 0) > 0) return;
     if (radarFileKey !== null) return;
@@ -774,6 +795,7 @@ export function AlertsMap({
           tileSize: 256,
           minzoom: 0,
           maxzoom: RADAR_MAX_ZOOM,
+          bounds: RADAR_BOUNDS,
           attribution: "MRMS · NOAA / NSSL",
         });
       }
@@ -812,8 +834,95 @@ export function AlertsMap({
       if (map.getLayer(layerId)) map.removeLayer(layerId);
       if (map.getSource(sourceId)) map.removeSource(sourceId);
       existing.delete(fileKey);
+      frameTileLoadStatesRef.current.delete(fileKey);
     }
   }, [ready, effectiveFrames]);
+
+  // Track the exact visible-tile attempt set for each frame. ``dataloading``
+  // marks a requested tile pending and ``sourcedata`` marks that same tile
+  // decoded. An aborted request remains in the attempt denominator unless a
+  // viewport move clears the whole cohort; otherwise hiding a timed-out layer
+  // could erase precisely the missing tiles and certify a partial frame.
+  useEffect(() => {
+    if (!ready || !mapRef.current) return;
+    const map = mapRef.current;
+    const stateFor = (fileKey: string): FrameTileLoadState => {
+      const existing = frameTileLoadStatesRef.current.get(fileKey);
+      if (existing) return existing;
+      const created: FrameTileLoadState = {
+        requested: new Set(),
+        loaded: new Set(),
+      };
+      frameTileLoadStatesRef.current.set(fileKey, created);
+      return created;
+    };
+    const handleDataLoading = (event: RadarTileEvent) => {
+      const fileKey = frameKeyFromSourceId(event.sourceId);
+      const tileKey = tileKeyFromEvent(event);
+      if (fileKey === null || tileKey === null) return;
+      const state = stateFor(fileKey);
+      state.requested.add(tileKey);
+      // A repeated request is a new attempt. It must decode again before the
+      // frame can be considered complete; a historical success is not proof
+      // that the currently requested tile is paintable.
+      state.loaded.delete(tileKey);
+    };
+    const handleSourceData = (event: RadarTileEvent) => {
+      const fileKey = frameKeyFromSourceId(event.sourceId);
+      const tileKey = tileKeyFromEvent(event);
+      if (fileKey === null || tileKey === null || !event.tile) return;
+      const state = stateFor(fileKey);
+      state.requested.add(tileKey);
+      state.loaded.add(tileKey);
+    };
+    const handleDataAbort = (event: RadarTileEvent) => {
+      const fileKey = frameKeyFromSourceId(event.sourceId);
+      const tileKey = tileKeyFromEvent(event);
+      if (fileKey === null || tileKey === null) return;
+      const state = frameTileLoadStatesRef.current.get(fileKey);
+      // Viewport animation legitimately retires offscreen parent/child tiles;
+      // remove those from the moving cohort. Layer-hide/timeouts are not a
+      // viewport change, so their aborted tiles stay unsatisfied.
+      if (viewportMovingRef.current) state?.requested.delete(tileKey);
+      state?.loaded.delete(tileKey);
+    };
+    const handleViewportMoveStart = () => {
+      viewportMovingRef.current = true;
+      frameTileLoadStatesRef.current.clear();
+      setFrameSwapRetry(null);
+      setFrameViewportRevision((revision) => revision + 1);
+    };
+    const handleViewportMoveEnd = () => {
+      viewportMovingRef.current = false;
+      frameTileLoadStatesRef.current.clear();
+
+      // Rebuild only an uncommitted candidate source. setTiles with the same
+      // immutable URL deliberately reloads MapLibre's source cache so the
+      // stable post-move viewport emits a fresh, exact tile cohort; the
+      // already committed frame remains untouched and painted underneath.
+      const targetKey = radarTargetKeyRef.current;
+      if (targetKey !== null && targetKey !== visibleFrameKeyRef.current) {
+        const source = map.getSource(frameSourceId(targetKey)) as
+          | { setTiles?: (tiles: string[]) => unknown }
+          | undefined;
+        source?.setTiles?.([buildRadarTileUrl(targetKey)]);
+      }
+      setFrameSwapRetry(null);
+      setFrameViewportRevision((revision) => revision + 1);
+    };
+    map.on("dataloading", handleDataLoading);
+    map.on("sourcedata", handleSourceData);
+    map.on("dataabort", handleDataAbort);
+    map.on("movestart", handleViewportMoveStart);
+    map.on("moveend", handleViewportMoveEnd);
+    return () => {
+      map.off("dataloading", handleDataLoading);
+      map.off("sourcedata", handleSourceData);
+      map.off("dataabort", handleDataAbort);
+      map.off("movestart", handleViewportMoveStart);
+      map.off("moveend", handleViewportMoveEnd);
+    };
+  }, [ready]);
 
   // Frame visibility. In multi-source mode we reveal the target frame
   // immediately, but keep the previous frame visible until MapLibre
@@ -846,13 +955,27 @@ export function AlertsMap({
     setLayerVisibility(map, RADAR_LAYER_ID, false);
     const previousKey = visibleFrameKeyRef.current;
     const targetKey = radarFileKey;
+    const retryAttempt =
+      frameSwapRetry?.targetKey === targetKey &&
+      frameSwapRetry.previousKey === previousKey
+        ? frameSwapRetry.attempt
+        : 0;
 
     for (const fileKey of frameSourceKeysRef.current) {
       const visible = fileKey === targetKey || fileKey === previousKey;
       setLayerVisibility(map, frameLayerId(fileKey), visible);
+      // Keep the candidate paint-transparent while MapLibre fetches it. The
+      // source remains layout-visible (and therefore loads), but users see a
+      // coherent last-known-good frame instead of a checkerboard during the
+      // validation window.
+      setLayerOpacity(
+        map,
+        frameLayerId(fileKey),
+        fileKey === targetKey && previousKey !== null && previousKey !== targetKey
+          ? 0
+          : 0.78,
+      );
     }
-
-    visibleFrameKeyRef.current = targetKey;
 
     const dropStaleSource = (fileKey: string): void => {
       const sourceId = frameSourceId(fileKey);
@@ -860,11 +983,14 @@ export function AlertsMap({
       if (map.getLayer(layerId)) map.removeLayer(layerId);
       if (map.getSource(sourceId)) map.removeSource(sourceId);
       frameSourceKeysRef.current.delete(fileKey);
+      frameTileLoadStatesRef.current.delete(fileKey);
     };
 
     const hideStaleFrames = () => {
       for (const fileKey of frameSourceKeysRef.current) {
-        setLayerVisibility(map, frameLayerId(fileKey), fileKey === targetKey);
+        const isTarget = fileKey === targetKey;
+        setLayerVisibility(map, frameLayerId(fileKey), isTarget);
+        if (isTarget) setLayerOpacity(map, frameLayerId(fileKey), 0.78);
       }
       // Reconciliation guards ``previousKey`` from teardown so the
       // cross-fade has something to paint. Now that the new tiles
@@ -877,41 +1003,111 @@ export function AlertsMap({
         );
         if (!desired.has(previousKey)) dropStaleSource(previousKey);
       }
+      // This ref tracks the committed, user-visible frame—not merely the
+      // candidate currently loading behind it. Viewport-driven effect reruns
+      // must keep validating against the last known good key.
+      visibleFrameKeyRef.current = targetKey;
+    };
+
+    const restorePreviousFrame = () => {
+      for (const fileKey of frameSourceKeysRef.current) {
+        const isPrevious = fileKey === previousKey;
+        setLayerVisibility(map, frameLayerId(fileKey), isPrevious);
+        setLayerOpacity(map, frameLayerId(fileKey), isPrevious ? 0.78 : 0);
+      }
+      visibleFrameKeyRef.current = previousKey;
+      // An all-404 source may never drive the map-wide loading tracker back
+      // to idle. The failed target is hidden now, so let the loop continue
+      // from the last frame that actually painted.
+      setRadarLoading(false);
+    };
+
+    const targetFrameIsComplete = (): boolean => {
+      const tileState = frameTileLoadStatesRef.current.get(targetKey);
+      const requiredTileKeys =
+        retryAttempt > 0 && frameSwapRetry !== null
+          ? frameSwapRetry.requiredTileKeys
+          : [...(tileState?.requested ?? [])];
+      return (
+        tileState !== undefined &&
+        requiredTileKeys.length > 0 &&
+        requiredTileKeys.every((tileKey) => tileState.loaded.has(tileKey))
+      );
     };
 
     if (previousKey && previousKey !== targetKey) {
-      // Defer to ``idle`` unconditionally. Checking ``areTilesLoaded``
-      // here is racy: ``setLayerVisibility`` above just queued a
-      // redraw, but MapLibre hasn't yet kicked off tile fetches for
-      // the newly-revealed source — ``areTilesLoaded`` returns true
-      // (nothing in flight) and we'd tear the previous frame down
-      // before the new one is painted, reintroducing the blank-radar
-      // gap this whole multi-source path was designed to avoid. The
-      // visibility toggle itself transitions the map out of idle, so
-      // the next ``idle`` is guaranteed to fire after the new tiles
-      // land (or immediately if everything is cached).
-      //
-      // Backstop timeout: if a fade-targeted source 404s for every
-      // tile (e.g. R2 prewarm hasn't caught up yet — see PR #97),
-      // MapLibre can stay in a perpetually-dirty state and never
-      // fire ``idle``. The timeout bounds how long we keep the
-      // previous frame visible — 4× the fade duration so the
-      // cross-fade still completes naturally on the happy path.
+      // ``idle`` only means requests settled; MapLibre treats 404 tiles as
+      // settled too. Promote the target only when every requested viewport
+      // tile emitted a successful sourcedata event. Otherwise roll back to
+      // the last-known-good frame instead of accepting a partial pyramid.
+      // A timeout retry may find that the original request completed while
+      // React was restoring the previous layer. Promote it immediately
+      // instead of waiting for an idle event that has already fired.
+      if (targetFrameIsComplete()) {
+        hideStaleFrames();
+        return;
+      }
+
       let done = false;
-      const wrapped = (): void => {
+      let timer: number | undefined;
+      const finishFrameSwap = (timedOut: boolean): void => {
         if (done) return;
         done = true;
-        hideStaleFrames();
+        map.off("idle", handleIdle);
+        if (timer !== undefined) window.clearTimeout(timer);
+        if (targetFrameIsComplete()) {
+          hideStaleFrames();
+        } else {
+          // Snapshot the original attempt's denominator before hiding the
+          // target emits dataabort and mutates its live tracking set.
+          const requiredTileKeys =
+            retryAttempt > 0 && frameSwapRetry !== null
+              ? frameSwapRetry.requiredTileKeys
+              : [
+                  ...(frameTileLoadStatesRef.current.get(targetKey)
+                    ?.requested ?? []),
+                ];
+          // A timeout is ambiguous: requests may still be healthy but slow.
+          // Keep both layout-visible (candidate opacity remains zero) so its
+          // in-flight requests are not aborted, and replace only the guard
+          // with an exponentially longer one. A settled incomplete frame, or
+          // a candidate that exhausts every guard, rolls back definitively.
+          if (
+            timedOut &&
+            retryAttempt < RADAR_FRAME_MAX_TIMEOUT_RETRIES
+          ) {
+            setFrameSwapRetry({
+              targetKey,
+              previousKey,
+              attempt: retryAttempt + 1,
+              requiredTileKeys,
+            });
+          } else {
+            restorePreviousFrame();
+          }
+        }
       };
-      map.once("idle", wrapped);
-      const timer = window.setTimeout(wrapped, RADAR_FRAME_FADE_MS * 4);
+      const handleIdle = (): void => finishFrameSwap(false);
+      map.once("idle", handleIdle);
+      timer = window.setTimeout(
+        () => finishFrameSwap(true),
+        RADAR_FRAME_LOAD_TIMEOUT_MS * 2 ** retryAttempt,
+      );
       return () => {
-        map.off("idle", wrapped);
-        window.clearTimeout(timer);
+        map.off("idle", handleIdle);
+        if (timer !== undefined) window.clearTimeout(timer);
       };
     }
     hideStaleFrames();
-  }, [ready, radarFileKey, showRadar, effectiveFrames]);
+  }, [
+    ready,
+    radarFileKey,
+    showRadar,
+    effectiveFrames,
+    frameSwapRetry,
+    frameViewportRevision,
+    setRadarLoading,
+  ]);
 
   // Prefetch a bounded center-biased subset of the next loop frame's
   // tiles. This is intentionally modest: MapLibre remains the only
@@ -1231,16 +1427,16 @@ function prioritizedTileCoords(
  *
  * Standard XYZ tile math: ``2^z`` total tiles per axis at zoom ``z``;
  * x is uniform in longitude, y is the Mercator latitude formula.
- * MapLibre's ``getZoom()`` returns a fractional zoom — we round to
- * the integer level the tile pyramid actually serves, which is what
- * the visible raster source consumes.
+ * MapLibre's ``getZoom()`` returns a fractional zoom — we round it, then
+ * clamp to the highest published radar zoom so the lookahead requests the
+ * same overzoomed source tile that the visible raster consumes.
  *
  * The bounds intersect is conservative — for tiles partially in
  * view we still prefetch them so a tiny pan during the loop doesn't
  * flash an unprefetched edge.
  */
 function visibleTileCoords(map: MapLibreMap): TileCoord[] {
-  const z = Math.round(map.getZoom());
+  const z = Math.min(RADAR_MAX_ZOOM, Math.round(map.getZoom()));
   if (z < 0) return [];
   const bounds = map.getBounds();
   const n = 1 << z;
@@ -1255,10 +1451,15 @@ function visibleTileCoords(map: MapLibreMap): TileCoord[] {
     );
   };
 
-  const west = bounds.getWest();
-  const east = bounds.getEast();
-  const south = bounds.getSouth();
-  const north = bounds.getNorth();
+  // Intersect the viewport with the source coverage before generating XYZ
+  // coordinates. Panning into the Atlantic/Pacific should produce no
+  // speculative image requests, while a viewport straddling the boundary
+  // still warms the tiles that genuinely overlap CONUS.
+  const west = Math.max(bounds.getWest(), RADAR_BOUNDS[0]);
+  const east = Math.min(bounds.getEast(), RADAR_BOUNDS[2]);
+  const south = Math.max(bounds.getSouth(), RADAR_BOUNDS[1]);
+  const north = Math.min(bounds.getNorth(), RADAR_BOUNDS[3]);
+  if (west > east || south > north) return [];
 
   const xMin = Math.max(0, Math.min(n - 1, lonToX(west)));
   const xMax = Math.max(0, Math.min(n - 1, lonToX(east)));

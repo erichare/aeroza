@@ -13,7 +13,11 @@ from aeroza.cli import prewarm_tiles
 from aeroza.ingest.mrms_zarr import MrmsGridLocator
 from aeroza.stream.subscriber import InMemoryMrmsGridSubscriber
 from aeroza.tiles.cache import TilePngCache
-from aeroza.tiles.prewarm import DEFAULT_PREWARM_FORMATS, DEFAULT_PREWARM_ZOOMS
+from aeroza.tiles.prewarm import (
+    DEFAULT_CATALOG_RECONCILE_INTERVAL_SECONDS,
+    DEFAULT_PREWARM_FORMATS,
+    DEFAULT_PREWARM_ZOOMS,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -22,6 +26,7 @@ def test_parser_defaults() -> None:
     args = prewarm_tiles.build_parser().parse_args([])
     assert tuple(args.zooms) == DEFAULT_PREWARM_ZOOMS
     assert tuple(args.formats) == DEFAULT_PREWARM_FORMATS
+    assert args.reconcile_interval == DEFAULT_CATALOG_RECONCILE_INTERVAL_SECONDS
     assert args.no_r2 is False
 
 
@@ -214,11 +219,21 @@ async def test_run_uses_r2_when_configured(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(prewarm_tiles, "_drive", fake_drive)
 
     args = prewarm_tiles.build_parser().parse_args([])
-    settings = type("S", (), {"env": "production", "nats_url": "nats://x"})()
+    settings = type(
+        "S",
+        (),
+        {
+            "env": "production",
+            "nats_url": "nats://x",
+            "database_url": "postgresql+asyncpg://aeroza:aeroza@localhost/aeroza",
+        },
+    )()
     rc = await prewarm_tiles._run(args=args, settings=settings)
     assert rc == 0
     assert captured["kwargs"]["r2_client"] is sentinel_r2
     assert captured["kwargs"]["lru_cache"] is None
+    assert callable(captured["kwargs"]["catalog_loader"])
+    assert captured["kwargs"]["reconcile_interval_s"] == DEFAULT_CATALOG_RECONCILE_INTERVAL_SECONDS
 
 
 async def test_run_no_r2_flag_skips_r2_even_when_configured(

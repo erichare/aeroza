@@ -594,7 +594,13 @@ class _PointerRecordingR2:
         return False
 
     async def put_latest_pointer(
-        self, *, file_key: str, valid_at: str, product: str, level: str
+        self,
+        *,
+        file_key: str,
+        valid_at: str,
+        product: str,
+        level: str,
+        completed_file_keys: object = (),
     ) -> None:
         self.pointer_calls.append(
             {"file_key": file_key, "valid_at": valid_at, "product": product, "level": level}

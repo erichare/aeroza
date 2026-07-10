@@ -159,6 +159,7 @@ test.describe("/map", () => {
           validAt: items[0]?.validAt,
           product: items[0]?.product,
           level: items[0]?.level,
+          completedFileKeys: items.map((item) => item.fileKey),
         },
       }),
     );

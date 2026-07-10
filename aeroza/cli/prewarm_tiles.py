@@ -1,15 +1,14 @@
 """``aeroza-prewarm-tiles`` worker.
 
-Long-lived consumer that subscribes to ``aeroza.mrms.grids.new`` and
-renders the CONUS tile pyramid (z=2..6) for each freshly-materialised
-grid, uploading every tile to Cloudflare R2 so the static
+Long-lived worker that subscribes to ``aeroza.mrms.grids.new`` and
+periodically reconciles the durable materialised-grid catalog. It renders
+the CONUS tile pyramid (z=0..6) for the freshest pending grid, uploading
+every tile to Cloudflare R2 so the static
 ``tiles.aeroza.app`` origin serves them sub-100ms at 100% hit rate.
 
-Without this process running, the only thing populating R2 is the
-write-through path on the on-demand FastAPI tile route (PR #94) — and
-that only fills tiles a user has already requested, which is too slow
-for the radar loop's hammering pattern. The result is the production
-404 storm this CLI exists to close out.
+Without this process and valid R2 credentials, the production static origin
+has no complete pyramids or safe latest pointer. The result is the 404 storm
+this CLI exists to close out.
 
 Same shape as ``aeroza-nowcast-mrms`` — long-lived NATS consumer
 process with SIGTERM/SIGINT handling. Falls back gracefully when R2
@@ -31,12 +30,17 @@ from typing import Final
 import structlog
 
 from aeroza.config import Settings, get_settings
+from aeroza.ingest.mrms_zarr import MrmsGridLocator
+from aeroza.query.mrms_grids import find_latest_mrms_grid
+from aeroza.shared.db import Database, create_engine_and_session
 from aeroza.stream.nats import NatsMrmsGridSubscriber, nats_connection
 from aeroza.stream.subscriber import MrmsGridSubscriber
 from aeroza.tiles.cache import TilePngCache
 from aeroza.tiles.prewarm import (
+    DEFAULT_CATALOG_RECONCILE_INTERVAL_SECONDS,
     DEFAULT_PREWARM_FORMATS,
     DEFAULT_PREWARM_ZOOMS,
+    CatalogLoader,
     run_prewarm_consumer,
 )
 from aeroza.tiles.r2 import R2Client, build_r2_client
@@ -45,6 +49,8 @@ from aeroza.tiles.raster import TileFormat
 log = structlog.get_logger(__name__)
 
 _VALID_FORMATS: Final[frozenset[str]] = frozenset({"webp", "png"})
+DEFAULT_PRODUCT: Final[str] = "MergedReflectivityComposite"
+DEFAULT_LEVEL: Final[str] = "00.50"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -52,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="aeroza-prewarm-tiles",
         description=(
             "Subscribe to materialised-grid events and pre-render the "
-            "CONUS tile pyramid (z=2..6) into Cloudflare R2. Steady-state "
+            "CONUS tile pyramid (z=0..6) into Cloudflare R2. Steady-state "
             "this is what makes 'tiles.aeroza.app/{fileKey}/{z}/{x}/{y}.webp' "
             "a 100% R2 hit instead of falling back to the on-demand "
             "FastAPI tile route."
@@ -66,9 +72,18 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Zoom levels to prewarm "
             f"(default: {' '.join(map(str, DEFAULT_PREWARM_ZOOMS))}). "
-            "z>=7 is left to the on-demand write-through path — its tile "
-            "count is too high to prewarm within the grid cadence on a "
-            "single-vCPU box."
+            "z>=7 is overzoomed from z6 by the map client — its native tile "
+            "count is too high to prewarm reliably within the grid cadence "
+            "under the deployment's bounded worker budget."
+        ),
+    )
+    parser.add_argument(
+        "--reconcile-interval",
+        type=float,
+        default=DEFAULT_CATALOG_RECONCILE_INTERVAL_SECONDS,
+        help=(
+            "Seconds between durable latest-grid catalog checks "
+            f"(default: {DEFAULT_CATALOG_RECONCILE_INTERVAL_SECONDS:g})."
         ),
     )
     parser.add_argument(
@@ -111,6 +126,8 @@ def main(argv: list[str] | None = None) -> int:
 async def _run(*, args: argparse.Namespace, settings: Settings) -> int:
     r2_client: R2Client | None = None if args.no_r2 else build_r2_client(settings)
     lru_cache: TilePngCache | None = None
+    db: Database | None = None
+    catalog_loader: CatalogLoader | None = None
 
     if r2_client is None:
         # Fall back to the in-process LRU so local dev / smoke tests
@@ -125,8 +142,8 @@ async def _run(*, args: argparse.Namespace, settings: Settings) -> int:
                     "Set AEROZA_R2_ENDPOINT, AEROZA_R2_BUCKET, "
                     "AEROZA_R2_ACCESS_KEY_ID, AEROZA_R2_SECRET_ACCESS_KEY "
                     "so prewarm can populate the CDN-backed tile origin. "
-                    "Without these, tiles.aeroza.app will 404 until the "
-                    "on-demand write-through path catches up grid-by-grid."
+                    "Without these, the static tiles.aeroza.app origin and "
+                    "latest.json pointer cannot be populated."
                 ),
             )
             print(
@@ -137,16 +154,60 @@ async def _run(*, args: argparse.Namespace, settings: Settings) -> int:
             )
         lru_cache = TilePngCache()
 
-    async with nats_connection(settings.nats_url) as nats_client:
-        subscriber = NatsMrmsGridSubscriber(nats_client)
-        await _drive(
-            subscriber=subscriber,
-            r2_client=r2_client,
-            lru_cache=lru_cache,
-            zooms=tuple(args.zooms),
-            formats=tuple(args.formats),
+    if r2_client is not None:
+        # Core NATS gives low-latency fan-out but no durable replay. A
+        # single-connection catalog probe repairs missed latest-grid events.
+        db = create_engine_and_session(
+            settings.database_url,
+            pool_size=1,
+            max_overflow=0,
         )
+
+        async def load_latest_catalog_grid() -> tuple[MrmsGridLocator, ...]:
+            assert db is not None
+            return await _load_latest_catalog_grid(db)
+
+        catalog_loader = load_latest_catalog_grid
+
+    try:
+        async with nats_connection(settings.nats_url) as nats_client:
+            subscriber = NatsMrmsGridSubscriber(nats_client)
+            await _drive(
+                subscriber=subscriber,
+                r2_client=r2_client,
+                lru_cache=lru_cache,
+                zooms=tuple(args.zooms),
+                formats=tuple(args.formats),
+                catalog_loader=catalog_loader,
+                reconcile_interval_s=args.reconcile_interval,
+            )
+    finally:
+        if db is not None:
+            await db.dispose()
     return 0
+
+
+async def _load_latest_catalog_grid(db: Database) -> tuple[MrmsGridLocator, ...]:
+    """Return the current durable materialised grid as a prewarm locator."""
+    async with db.sessionmaker() as session:
+        view = await find_latest_mrms_grid(
+            session,
+            product=DEFAULT_PRODUCT,
+            level=DEFAULT_LEVEL,
+        )
+    if view is None:
+        return ()
+    return (
+        MrmsGridLocator(
+            file_key=view.file_key,
+            zarr_uri=view.zarr_uri,
+            variable=view.variable,
+            dims=view.dims,
+            shape=view.shape,
+            dtype=view.dtype,
+            nbytes=view.nbytes,
+        ),
+    )
 
 
 async def _drive(
@@ -156,6 +217,8 @@ async def _drive(
     lru_cache: TilePngCache | None,
     zooms: Iterable[int],
     formats: Iterable[TileFormat],
+    catalog_loader: CatalogLoader | None = None,
+    reconcile_interval_s: float = DEFAULT_CATALOG_RECONCILE_INTERVAL_SECONDS,
 ) -> None:
     stopper = asyncio.Event()
     _install_signal_handlers(stopper)
@@ -166,15 +229,33 @@ async def _drive(
             lru_cache=lru_cache,
             zooms=zooms,
             formats=formats,
+            catalog_loader=catalog_loader,
+            reconcile_interval_s=reconcile_interval_s,
         ),
         name="tiles.prewarm.event_consumer",
     )
+    stopper_task = asyncio.create_task(
+        stopper.wait(),
+        name="tiles.prewarm.shutdown_waiter",
+    )
     try:
-        await stopper.wait()
+        done, _pending = await asyncio.wait(
+            {consumer_task, stopper_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if stopper_task in done:
+            return
+
+        # Propagate failures so the process manager can restart a worker whose
+        # only consumer died. A clean return is also unexpected: without the
+        # subscription there is no useful service left to keep alive.
+        await consumer_task
+        raise RuntimeError("tile prewarm consumer stopped unexpectedly")
     finally:
-        consumer_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await consumer_task
+        for task in (consumer_task, stopper_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(consumer_task, stopper_task, return_exceptions=True)
 
 
 def _install_signal_handlers(stopper: asyncio.Event) -> None:

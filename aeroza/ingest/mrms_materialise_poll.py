@@ -67,21 +67,19 @@ async def materialise_unmaterialised_once(
        fan out across files — Zarr writes touch the filesystem and
        cfgrib's eccodes binding is not thread-safe; one-at-a-time keeps
        the worker boring and predictable.
-    3. After a successful materialisation, publish ``aeroza.mrms.grids.new``
-       via ``publisher``. Defaults to :class:`NullMrmsGridPublisher` when
-       streaming is disabled. Publisher errors are logged but do not roll
-       back the materialisation — the catalog is durable, a future replay
-       can catch up missed events. Same envelope as the file-catalog
-       publisher.
+    3. After a successful materialisation that inserted or changed the
+       catalog, publish ``aeroza.mrms.grids.new`` via ``publisher``. A stale
+       candidate whose upsert was an identical no-op is not published.
+       Defaults to :class:`NullMrmsGridPublisher` when streaming is disabled.
+       Publisher errors are logged but do not roll back the materialisation —
+       the catalog is durable, a future replay can catch up missed events.
     4. Per-file failures are caught and logged; the rest of the batch
        still runs. The returned :class:`MaterialiseResult` reports both
        success and failure keys so the CLI can surface them.
 
-    Single-worker assumption: ``find_unmaterialised_files`` only returns
-    files without a grid, so every successful tick is a fresh
-    materialisation. With concurrent workers the upsert's WHERE-clause
-    no-op semantic protects DB integrity, but the publisher would still
-    fire — see the file-catalog publisher for the same trade-off.
+    ``find_unmaterialised_files`` normally returns only files without a grid.
+    If a concurrent worker commits after this tick's scan, the catalog's
+    affected/no-op result suppresses the duplicate event.
     """
     pub = publisher if publisher is not None else NullMrmsGridPublisher()
 
@@ -116,6 +114,12 @@ async def materialise_unmaterialised_once(
             continue
 
         materialised.append(file.key)
+        if not locator.catalog_changed:
+            log.debug(
+                "mrms.materialise.tick.publish_skipped_noop",
+                key=file.key,
+            )
+            continue
         try:
             await pub.publish_new_grid(locator)
         except Exception as exc:

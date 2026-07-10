@@ -170,17 +170,22 @@ async def _drive(
     target_root = Path(args.target_root)
     target_root.mkdir(parents=True, exist_ok=True)
     s3_client = open_data_s3_client()
+    # The interval backstop and event consumer share one materialisation
+    # pipeline. Serialise their scans/writes so the same pending file cannot
+    # be decoded, written, and published twice within this worker process.
+    materialise_lock = asyncio.Lock()
 
     async def tick() -> None:
-        await materialise_unmaterialised_once(
-            db=db,
-            s3_client=s3_client,
-            target_root=target_root,
-            product=args.product,
-            level=args.level,
-            batch_size=args.batch_size,
-            publisher=publisher,
-        )
+        async with materialise_lock:
+            await materialise_unmaterialised_once(
+                db=db,
+                s3_client=s3_client,
+                target_root=target_root,
+                product=args.product,
+                level=args.level,
+                batch_size=args.batch_size,
+                publisher=publisher,
+            )
 
     if args.once:
         # `--once` is a cron-friendly single tick; subscriptions don't make
@@ -219,6 +224,7 @@ async def _drive(
                 level=args.level,
                 batch_size=args.batch_size,
                 publisher=publisher,
+                materialise_lock=materialise_lock,
             ),
             name="mrms.materialise.event_consumer",
         )
@@ -260,8 +266,8 @@ async def _hint_if_more_pending(
 
     try:
         async with db.sessionmaker() as session:
-            # OUTER JOIN on file_key (the grid table's PK), then filter
-            # to rows whose join side came back NULL — i.e. unmaterialised.
+            # OUTER JOIN on file_key (the grid table's PK), then filter to
+            # rows whose join side is NULL — i.e. not materialised yet.
             stmt = (
                 select(func.count())
                 .select_from(MrmsFileRow)

@@ -155,6 +155,9 @@ jobs:
       DATABASE_URL: postgresql+asyncpg://aeroza:aeroza@localhost:5432/aeroza
       AEROZA_NATS_URL: nats://localhost:4222
       NEXT_PUBLIC_AEROZA_API_URL: http://localhost:8000
+      # Build the same static-R2 radar path production uses. Playwright
+      # intercepts this test-only origin, including latest.json and WebPs.
+      NEXT_PUBLIC_AEROZA_TILES_URL: https://radar.test
       AEROZA_WEB_E2E_PORT: "3100"
       AEROZA_WEB_E2E_REUSE_SERVER: "1"
       AEROZA_WEB_E2E_BASE_URL: http://localhost:3100
