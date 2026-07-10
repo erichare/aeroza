@@ -32,14 +32,14 @@ FILE_KEY: str = (
 )
 
 
-def _file(key: str = FILE_KEY) -> MrmsFile:
+def _file(key: str = FILE_KEY, *, etag: str | None = "v1") -> MrmsFile:
     return MrmsFile(
         key=key,
         product="MergedReflectivityComposite",
         level="00.50",
         valid_at=datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
         size_bytes=10_000,
-        etag="v1",
+        etag=etag,
     )
 
 
@@ -115,11 +115,18 @@ async def test_materialises_one_file_end_to_end(integration_db: Database, tmp_pa
     assert row.zarr_uri == locator.zarr_uri
     assert row.variable == "reflectivity"
     assert row.dtype == "float32"
+    assert row.source_etag == "v1"
 
 
-async def test_re_materialising_overwrites_zarr_and_updates_row(
+async def test_re_materialising_same_source_keeps_published_version_and_cleans_candidate(
     integration_db: Database, tmp_path: Path
 ) -> None:
+    """A duplicate source object is a catalog no-op, even if decoded twice.
+
+    The replacement writer still produces an isolated candidate version.  Once
+    the source ETag proves it is a stale duplicate, that unpublished candidate
+    must be removed and the catalog's existing immutable URI left untouched.
+    """
     await _seed_catalog_row(integration_db)
     file = _file()
 
@@ -133,28 +140,78 @@ async def test_re_materialising_overwrites_zarr_and_updates_row(
     async with integration_db.sessionmaker() as session:
         before = (await session.execute(select(MrmsGridRow))).scalar_one()
     initial_materialised_at = before.materialised_at
+    published_paths = set(tmp_path.rglob("*.zarr"))
 
-    # Second pass with different data.
+    # A stale duplicate decode can differ in memory while still referring to
+    # the exact same source object. Source identity, not array metadata or the
+    # candidate URI, decides whether the catalog advances.
     d2, dec2 = _patch_download_and_decode(da=_synthetic_da(scale=10.0))
     with d2, dec2:
         second = await materialise_mrms_file(
             db=integration_db, s3_client=object(), file=file, target_root=tmp_path
         )
 
-    assert second.zarr_uri == first.zarr_uri  # deterministic path
-    reopened = xr.open_zarr(second.zarr_uri)
+    assert second.catalog_changed is False
+    reopened = xr.open_zarr(first.zarr_uri)
     np.testing.assert_array_equal(
-        reopened["reflectivity"].values, (np.arange(20, dtype=np.float32).reshape(4, 5) * 10.0)
+        reopened["reflectivity"].values,
+        _synthetic_da(scale=1.0).values,
     )
+    assert set(tmp_path.rglob("*.zarr")) == published_paths
 
-    # Catalog row's materialised_at should have advanced (real change to the
-    # locator dict — different shape/etag/uri triggers the WHERE clause).
     async with integration_db.sessionmaker() as session:
         after = (await session.execute(select(MrmsGridRow))).scalar_one()
-    # The rows happen to be identical here (same shape/dims/dtype/uri/nbytes),
-    # so updated_at *won't* have advanced — that's the no-op semantic of the
-    # ``IS DISTINCT FROM`` filter, and the test pins it.
+    assert after.zarr_uri == first.zarr_uri
+    assert after.source_etag == "v1"
     assert after.materialised_at == initial_materialised_at
+
+
+async def test_failed_catalog_update_preserves_published_version_and_cleans_candidate(
+    integration_db: Database,
+    tmp_path: Path,
+) -> None:
+    """A candidate is not published merely because its Zarr write completed.
+
+    If the catalog transaction fails, readers holding the old locator must
+    still see the old bytes, and the unpublished version must not accumulate on
+    disk.  This pins the DB commit as the publication boundary.
+    """
+    original_file = _file(etag="v1")
+    await _seed_catalog_row(integration_db, original_file)
+    d1, dec1 = _patch_download_and_decode(da=_synthetic_da(scale=1.0))
+    with d1, dec1:
+        published = await materialise_mrms_file(
+            db=integration_db,
+            s3_client=object(),
+            file=original_file,
+            target_root=tmp_path,
+        )
+
+    published_paths = set(tmp_path.rglob("*.zarr"))
+    changed_file = _file(etag="v2")
+    await _seed_catalog_row(integration_db, changed_file)
+    d2, dec2 = _patch_download_and_decode(da=_synthetic_da(scale=10.0))
+    upsert = patch(
+        "aeroza.ingest.mrms_grids.upsert_mrms_grid_with_outcome",
+        side_effect=RuntimeError("catalog unavailable"),
+    )
+    with d2, dec2, upsert, pytest.raises(RuntimeError, match="catalog unavailable"):
+        await materialise_mrms_file(
+            db=integration_db,
+            s3_client=object(),
+            file=changed_file,
+            target_root=tmp_path,
+        )
+
+    assert set(tmp_path.rglob("*.zarr")) == published_paths
+    np.testing.assert_array_equal(
+        xr.open_zarr(published.zarr_uri)["reflectivity"].values,
+        _synthetic_da(scale=1.0).values,
+    )
+    async with integration_db.sessionmaker() as session:
+        row = (await session.execute(select(MrmsGridRow))).scalar_one()
+    assert row.zarr_uri == published.zarr_uri
+    assert row.source_etag == "v1"
 
 
 async def test_propagates_decode_failure_without_writing_zarr(

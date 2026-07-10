@@ -76,6 +76,17 @@ async def _seed_file(integration_db: Database, file: MrmsFile | None = None) -> 
         await session.commit()
 
 
+def test_grid_model_records_materialised_source_etag() -> None:
+    """The grid row needs the source version used to produce its Zarr URI.
+
+    ``mrms_files.etag`` is mutable discovery state, so comparing it with a
+    separately persisted materialised ETag is what makes same-key replacement
+    objects visible to the pending scan. The integration suite's Alembic setup
+    additionally proves that the corresponding database column is migrated.
+    """
+    assert "source_etag" in MrmsGridRow.__table__.columns
+
+
 async def test_inserts_new_grid(db_session: AsyncSession, integration_db: Database) -> None:
     await _seed_file(integration_db)
 

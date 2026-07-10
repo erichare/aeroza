@@ -37,6 +37,7 @@ interface TileRequest {
 interface RadarMocksOptions {
   grids?: ReadonlyArray<GridFixture>;
   latestFileKey?: string;
+  completedFileKeys?: ReadonlyArray<string>;
   latestDelayMs?: number;
   gridsDelayMs?: number;
   onApiTile?: (url: string) => void;
@@ -135,6 +136,9 @@ async function installRadarMocks(
           validAt: latestGrid?.validAt ?? new Date().toISOString(),
           product: latestGrid?.product ?? "MergedReflectivityComposite",
           level: latestGrid?.level ?? "00.50",
+          ...(options.completedFileKeys
+            ? { completedFileKeys: options.completedFileKeys }
+            : {}),
         },
       });
       return;
@@ -288,7 +292,7 @@ test.describe("radar tile performance regressions", () => {
     const requests: TileRequest[] = [];
     await installRadarMocks(page, {
       grids: frames,
-      latestFileKey: "frame-current",
+      latestFileKey: "frame-next",
       onStaticTile: (request) => requests.push(request),
     });
     await page.goto("/map");
@@ -322,7 +326,7 @@ test.describe("radar tile performance regressions", () => {
     const requests: TileRequest[] = [];
     await installRadarMocks(page, {
       grids: frames,
-      latestFileKey: "frame-current",
+      latestFileKey: "frame-next",
       onStaticTile: (request) => requests.push(request),
     });
     await page.goto("/map");
@@ -359,7 +363,7 @@ test.describe("radar tile performance regressions", () => {
   test("keeps the prior frame painted when every tile in its replacement fails", async ({
     page,
   }) => {
-    const frames = [grid("frame-good", 4), grid("frame-missing", 2)];
+    const frames = [grid("frame-good", 2), grid("frame-missing", 4)];
     await installRadarMocks(page, {
       grids: frames,
       latestFileKey: "frame-good",
@@ -374,7 +378,7 @@ test.describe("radar tile performance regressions", () => {
       .toBeGreaterThan(0.5);
 
     await page.getByRole("button", { name: /loop 1h/i }).click();
-    await expect(page.getByText(/Looping .*2\/2/)).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByText(/Looping .*1\/2/)).toBeVisible({ timeout: 5_000 });
     await page.waitForTimeout(900);
 
     expect(await redPixelRatio(page, canvas)).toBeGreaterThan(0.5);
@@ -411,6 +415,72 @@ test.describe("radar tile performance regressions", () => {
     expect(
       requests.some((request) => request.fileKey === "not-prewarmed"),
     ).toBe(false);
+  });
+
+  test("uses exact completed key membership instead of treating latest.json as a timestamp watermark", async ({
+    page,
+  }) => {
+    const frames = [
+      grid("completed-old", 8),
+      grid("coalesced-middle", 6),
+      grid("completed-latest", 4),
+    ];
+    const requests: TileRequest[] = [];
+    await installRadarMocks(page, {
+      grids: frames,
+      latestFileKey: "completed-latest",
+      completedFileKeys: ["completed-old", "completed-latest"],
+      onStaticTile: (request) => requests.push(request),
+    });
+    await page.goto("/map");
+    await waitForMap(page);
+    await expect(page.getByRole("button", { name: /loop 1h/i })).toBeEnabled();
+
+    requests.length = 0;
+    await page.getByRole("button", { name: /loop 1h/i }).click();
+    await page.getByRole("tab", { name: "8×" }).click();
+    await page.waitForTimeout(1_000);
+
+    expect(
+      requests.filter((request) => request.fileKey === "coalesced-middle"),
+    ).toEqual([]);
+  });
+
+  test("keeps the last-known-good frame when only part of its replacement loads", async ({
+    page,
+  }) => {
+    const frames = [grid("frame-partial", 4), grid("frame-good", 2)];
+    const partialRequests: TileRequest[] = [];
+    const partialStatus = (request: TileRequest): number =>
+      (request.x + request.y) % 2 === 0 ? 200 : 404;
+    await installRadarMocks(page, {
+      grids: frames,
+      latestFileKey: "frame-good",
+      completedFileKeys: frames.map((frame) => frame.fileKey),
+      onStaticTile: (request) => {
+        if (request.fileKey === "frame-partial") partialRequests.push(request);
+      },
+      staticTileStatus: (request) =>
+        request.fileKey === "frame-partial" ? partialStatus(request) : 200,
+      staticTileBody: (request) =>
+        request.fileKey === "frame-good" ? RED_PNG : TRANSPARENT_PNG,
+    });
+    await page.goto("/map");
+    const canvas = await waitForMap(page);
+    await expect
+      .poll(() => redPixelRatio(page, canvas), { timeout: 10_000 })
+      .toBeGreaterThan(0.5);
+
+    await page.getByRole("button", { name: /loop 1h/i }).click();
+    await expect
+      .poll(
+        () => new Set(partialRequests.map(partialStatus)).size,
+        { timeout: 5_000 },
+      )
+      .toBe(2);
+    await page.waitForTimeout(500);
+
+    expect(await redPixelRatio(page, canvas)).toBeGreaterThan(0.5);
   });
 
   test("allows latest.json to use its short HTTP cache policy", async ({ page }) => {

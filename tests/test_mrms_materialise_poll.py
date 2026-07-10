@@ -42,6 +42,7 @@ def _file(
     valid_at: datetime | None = None,
     product: str = PRODUCT,
     level: str = LEVEL,
+    etag: str | None = "v1",
 ) -> MrmsFile:
     key = f"CONUS/{product}_{level}/20260501/MRMS_{product}_{level}_20260501-{suffix}.grib2.gz"
     return MrmsFile(
@@ -50,7 +51,7 @@ def _file(
         level=level,
         valid_at=valid_at or datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
         size_bytes=10_000,
-        etag="v1",
+        etag=etag,
     )
 
 
@@ -66,9 +67,9 @@ def _locator(file_key: str, *, zarr_uri: str = "/var/data/x.zarr") -> MrmsGridLo
     )
 
 
-def _synthetic_da() -> xr.DataArray:
+def _synthetic_da(*, scale: float = 1.0) -> xr.DataArray:
     return xr.DataArray(
-        np.arange(20, dtype=np.float32).reshape(4, 5),
+        np.arange(20, dtype=np.float32).reshape(4, 5) * scale,
         dims=("latitude", "longitude"),
         name="reflectivity",
     )
@@ -154,6 +155,67 @@ async def test_find_unmaterialised_returns_empty_when_all_done(
 
     found = await find_unmaterialised_files(db_session, product=PRODUCT, level=LEVEL, limit=10)
     assert found == ()
+
+
+async def test_changed_source_etag_is_pending_and_rematerialised_with_identical_metadata(
+    db_session: AsyncSession,
+    integration_db: Database,
+    tmp_path: Path,
+) -> None:
+    """Source identity must detect content changes that array metadata cannot.
+
+    An S3 object can be replaced at the same key while decoding to the same
+    shape, dtype, and byte count.  The materialised catalog therefore records
+    the source ETag and the pending scan compares it with ``mrms_files.etag``.
+    """
+    original = _file(etag="v1")
+    await _seed_files(integration_db, original)
+    download, decode = _patch_download_and_decode(da=_synthetic_da(scale=1.0))
+    with download, decode:
+        await materialise_unmaterialised_once(
+            db=integration_db,
+            s3_client=object(),
+            target_root=tmp_path,
+            product=PRODUCT,
+            level=LEVEL,
+        )
+
+    before = (await db_session.execute(select(MrmsGridRow))).scalar_one()
+    previous_uri = before.zarr_uri
+
+    changed = _file(etag="v2")
+    await _seed_files(integration_db, changed)
+    pending = await find_unmaterialised_files(
+        db_session,
+        product=PRODUCT,
+        level=LEVEL,
+        limit=10,
+    )
+    assert pending == (changed,)
+
+    publisher = InMemoryMrmsGridPublisher()
+    download, decode = _patch_download_and_decode(da=_synthetic_da(scale=10.0))
+    with download, decode:
+        result = await materialise_unmaterialised_once(
+            db=integration_db,
+            s3_client=object(),
+            target_root=tmp_path,
+            product=PRODUCT,
+            level=LEVEL,
+            publisher=publisher,
+        )
+
+    assert result.materialised_keys == (changed.key,)
+    assert result.failed_keys == ()
+    assert publisher.published_keys == (changed.key,)
+    await db_session.rollback()
+    refreshed = (await db_session.execute(select(MrmsGridRow))).scalar_one()
+    assert refreshed.source_etag == "v2"
+    assert refreshed.zarr_uri != previous_uri
+    np.testing.assert_array_equal(
+        xr.open_zarr(refreshed.zarr_uri)["reflectivity"].values,
+        _synthetic_da(scale=10.0).values,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -337,6 +399,11 @@ async def test_does_not_publish_when_catalog_upsert_is_unchanged(
             level=LEVEL,
         )
 
+    async with integration_db.sessionmaker() as session:
+        published = (await session.execute(select(MrmsGridRow))).scalar_one()
+        published_uri = published.zarr_uri
+    published_paths = set(tmp_path.rglob("*.zarr"))
+
     async def stale_candidate_scan(*_args: Any, **_kwargs: Any) -> tuple[MrmsFile, ...]:
         return (f,)
 
@@ -346,7 +413,10 @@ async def test_does_not_publish_when_catalog_upsert_is_unchanged(
         stale_candidate_scan,
     )
     publisher = InMemoryMrmsGridPublisher()
-    download, decode = _patch_download_and_decode()
+    # Different in-memory bytes with identical shape/dtype/nbytes make URI and
+    # source identity the only reliable distinction. The unchanged ETag wins:
+    # the candidate is stale and must not replace the published version.
+    download, decode = _patch_download_and_decode(da=_synthetic_da(scale=10.0))
     with download, decode:
         await materialise_unmaterialised_once(
             db=integration_db,
@@ -358,6 +428,15 @@ async def test_does_not_publish_when_catalog_upsert_is_unchanged(
         )
 
     assert publisher.published_keys == ()
+    assert set(tmp_path.rglob("*.zarr")) == published_paths
+    async with integration_db.sessionmaker() as session:
+        unchanged = (await session.execute(select(MrmsGridRow))).scalar_one()
+    assert unchanged.zarr_uri == published_uri
+    assert unchanged.source_etag == "v1"
+    np.testing.assert_array_equal(
+        xr.open_zarr(published_uri)["reflectivity"].values,
+        _synthetic_da(scale=1.0).values,
+    )
 
 
 async def test_publishes_when_existing_catalog_locator_really_changes(
