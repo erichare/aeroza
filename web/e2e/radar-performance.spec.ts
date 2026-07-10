@@ -693,7 +693,11 @@ test.describe("radar tile performance regressions", () => {
       staticTileDelayMs: (request) => {
         if (request.fileKey !== replacement.fileKey) return 0;
         initialReplacementZoom ??= request.z;
-        if (request.z === initialReplacementZoom) return 5_400;
+        // Keep the original cohort in flight comfortably past the zoom
+        // animation. On slower CI runners the 400 ms MapLibre transition can
+        // otherwise let a 5.4 s request finish and legitimately commit just
+        // before movestart, turning this into a timing-dependent false failure.
+        if (request.z === initialReplacementZoom) return 8_000;
         return (request.x + request.y) % 2 === 0 ? 0 : 5_400;
       },
       staticTileBody: (request) =>
@@ -728,6 +732,71 @@ test.describe("radar tile performance regressions", () => {
         intervals: [250, 500],
       })
       .toBeGreaterThan(0.5);
+  });
+
+  test("keeps the committed frame when radar is toggled during an incomplete replacement", async ({
+    page,
+  }) => {
+    test.setTimeout(20_000);
+    const current = grid("toggle-current", 4);
+    const replacement = grid("toggle-replacement", 2);
+    const allowReplacement = deferred<void>();
+    const requests: TileRequest[] = [];
+    const replacementStatus = (request: TileRequest): number =>
+      (request.x + request.y) % 2 === 0 ? 200 : 404;
+
+    await scheduleOneRadarRefresh(page);
+    await installRadarMocks(page, {
+      grids: [current, replacement],
+      latestPointer: async (requestNumber) => {
+        if (requestNumber === 1) {
+          return pointer(current, [current.fileKey, replacement.fileKey]);
+        }
+        await allowReplacement.promise;
+        return pointer(replacement, [current.fileKey, replacement.fileKey]);
+      },
+      onStaticTile: (request) => requests.push(request),
+      staticTileDelayMs: (request) =>
+        request.fileKey === replacement.fileKey &&
+        replacementStatus(request) === 404
+          ? 5_400
+          : 0,
+      staticTileStatus: (request) =>
+        request.fileKey === replacement.fileKey
+          ? replacementStatus(request)
+          : 200,
+      staticTileBody: (request) =>
+        request.fileKey === replacement.fileKey ? RED_PNG : TRANSPARENT_PNG,
+    });
+
+    await page.goto("/map");
+    const canvas = await waitForMap(page);
+    expect(await redPixelRatio(page, canvas)).toBeLessThan(0.1);
+
+    allowReplacement.resolve();
+    await expect
+      .poll(
+        () =>
+          requests.some(
+            (request) =>
+              request.fileKey === replacement.fileKey &&
+              replacementStatus(request) === 200,
+          ),
+        { timeout: 3_000 },
+      )
+      .toBe(true);
+    await page.waitForTimeout(500);
+
+    const radarToggle = page.getByRole("button", { name: /radar/i });
+    await radarToggle.click();
+    await expect(radarToggle).toHaveAttribute("aria-pressed", "false");
+    await radarToggle.click();
+    await expect(radarToggle).toHaveAttribute("aria-pressed", "true");
+
+    // Re-enabling radar must restore the last fully validated frame, not
+    // reveal the fast half of the still-incomplete red candidate.
+    await page.waitForTimeout(500);
+    expect(await redPixelRatio(page, canvas)).toBeLessThan(0.1);
   });
 
   test("does not promote a partial frame when its missing tile aborts at the timeout", async ({
