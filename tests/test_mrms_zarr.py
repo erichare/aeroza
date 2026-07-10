@@ -9,7 +9,10 @@ contract is "any DataArray in, MrmsGridLocator out".
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -107,6 +110,61 @@ def test_overwrites_existing_zarr_store(tmp_path: Path) -> None:
 
     reopened = xr.open_zarr(locator.zarr_uri)
     np.testing.assert_array_equal(reopened["reflectivity"].values, second.values)
+
+
+def test_stages_zarr_in_unique_sibling_then_atomically_replaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The public store path must never contain an in-progress Zarr write.
+
+    Run the same materialisation twice (removing the published store between
+    attempts) so the staging directory also has to be unique per attempt.
+    ``os.replace`` is the atomic publication boundary used by both direct
+    calls and :meth:`Path.replace`.
+    """
+    file_key = "x.grib2.gz"
+    final_path = zarr_path_for(tmp_path, file_key)
+    staged_paths: list[Path] = []
+    final_visible_before_to_zarr_returns: list[bool] = []
+    replacements: list[tuple[Path, Path]] = []
+
+    real_to_zarr = xr.DataArray.to_zarr
+    real_replace = os.replace
+
+    def observe_to_zarr(self: xr.DataArray, store: Any, *args: Any, **kwargs: Any) -> Any:
+        staged_paths.append(Path(store))
+        result = real_to_zarr(self, store, *args, **kwargs)
+        final_visible_before_to_zarr_returns.append(final_path.exists())
+        return result
+
+    def observe_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        src_path = Path(src)
+        dst_path = Path(dst)
+        if dst_path == final_path:
+            replacements.append((src_path, dst_path))
+        real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(xr.DataArray, "to_zarr", observe_to_zarr)
+    monkeypatch.setattr(os, "replace", observe_replace)
+
+    for _ in range(2):
+        locator = write_dataarray_to_zarr(
+            _synthetic_da(),
+            target_root=tmp_path,
+            file_key=file_key,
+        )
+        assert Path(locator.zarr_uri) == final_path
+        assert final_path.is_dir()
+        shutil.rmtree(final_path)
+
+    assert len(staged_paths) == 2
+    assert len(set(staged_paths)) == 2
+    assert all(path.parent == final_path.parent for path in staged_paths)
+    assert all(path != final_path for path in staged_paths)
+    assert final_visible_before_to_zarr_returns == [False, False]
+    assert replacements == [(path, final_path) for path in staged_paths]
+    assert all(not path.exists() for path in staged_paths)
 
 
 def test_creates_intermediate_directories(tmp_path: Path) -> None:

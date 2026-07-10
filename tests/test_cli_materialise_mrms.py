@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from aeroza.cli import materialise_mrms
+from aeroza.ingest import mrms_materialise_event
+from aeroza.ingest.mrms import MrmsFile
 from aeroza.ingest.mrms_materialise_poll import MaterialiseResult
 from aeroza.shared.db import Database
 from aeroza.stream.publisher import (
@@ -15,6 +19,7 @@ from aeroza.stream.publisher import (
     MrmsGridPublisher,
     NullMrmsGridPublisher,
 )
+from aeroza.stream.subscriber import InMemoryMrmsFileSubscriber
 
 pytestmark = pytest.mark.unit
 
@@ -151,6 +156,88 @@ async def test_drive_loop_mode_stops_on_event(
         args=args,
     )
     assert tick_count["n"] >= 1
+
+
+async def test_drive_serialises_interval_and_event_triggered_ticks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The interval backstop and NATS event path must share one lock.
+
+    Both triggers can fire for the same newly discovered file.  Let the
+    first tick pause, then give the other trigger time to enter.  Without a
+    shared lock both materialisers run concurrently and can decode/write/
+    publish the same grid twice.
+    """
+    trigger = MrmsFile(
+        key=(
+            "CONUS/MergedReflectivityComposite_00.50/20260501/"
+            "MRMS_MergedReflectivityComposite_00.50_20260501-120000.grib2.gz"
+        ),
+        product="MergedReflectivityComposite",
+        level="00.50",
+        valid_at=datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
+        size_bytes=10_000,
+        etag="v1",
+    )
+    subscriber = InMemoryMrmsFileSubscriber(initial=(trigger,))
+
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    two_calls_started = asyncio.Event()
+    active = 0
+    max_active = 0
+    call_count = 0
+
+    async def fake_poll(**_kwargs: Any) -> MaterialiseResult:
+        nonlocal active, call_count, max_active
+        call_count += 1
+        call_number = call_count
+        active += 1
+        max_active = max(max_active, active)
+        if call_count >= 2:
+            two_calls_started.set()
+        try:
+            if call_number == 1:
+                first_started.set()
+                await release_first.wait()
+            return MaterialiseResult(materialised_keys=(), failed_keys=())
+        finally:
+            active -= 1
+
+    controller_tasks: set[asyncio.Task[None]] = set()
+
+    def installer(stopper: asyncio.Event) -> None:
+        async def coordinate() -> None:
+            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            # Give the other trigger a deterministic opportunity to contend
+            # while the first materialisation is still in flight.
+            await asyncio.sleep(0.05)
+            release_first.set()
+            await asyncio.wait_for(two_calls_started.wait(), timeout=1.0)
+            await subscriber.close()
+            stopper.set()
+
+        task = asyncio.create_task(coordinate())
+        controller_tasks.add(task)
+        task.add_done_callback(controller_tasks.discard)
+
+    monkeypatch.setattr(materialise_mrms, "materialise_unmaterialised_once", fake_poll)
+    monkeypatch.setattr(mrms_materialise_event, "materialise_unmaterialised_once", fake_poll)
+    monkeypatch.setattr(materialise_mrms, "_install_signal_handlers", installer)
+    monkeypatch.setattr(materialise_mrms, "open_data_s3_client", lambda: object())
+
+    args = materialise_mrms.build_parser().parse_args(
+        ["--interval", "60", "--target-root", str(tmp_path)]
+    )
+    await materialise_mrms._drive(
+        db=object(),  # type: ignore[arg-type]
+        publisher=NullMrmsGridPublisher(),
+        subscriber=subscriber,
+        args=args,
+    )
+
+    assert call_count == 2
+    assert max_active == 1
 
 
 async def test_run_disposes_database_even_on_error(

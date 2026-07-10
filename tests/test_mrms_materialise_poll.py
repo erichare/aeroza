@@ -20,6 +20,7 @@ import xarray as xr
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aeroza.ingest import mrms_materialise_poll
 from aeroza.ingest.mrms import MrmsFile
 from aeroza.ingest.mrms_grids_models import MrmsGridRow
 from aeroza.ingest.mrms_grids_store import find_unmaterialised_files, upsert_mrms_grid
@@ -309,6 +310,101 @@ async def test_publishes_one_event_per_materialised_grid(
         )
 
     assert set(publisher.published_keys) == {a.key, b.key}
+
+
+async def test_does_not_publish_when_catalog_upsert_is_unchanged(
+    integration_db: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale candidate scan must not turn a no-op upsert into a duplicate event.
+
+    Interval and event ticks can both select a file before either commits.  The
+    second writer may therefore reach the upsert after the first has already
+    persisted the identical locator.  Simulate that stale scan directly and
+    require the publisher to follow the catalog's affected/no-op result.
+    """
+    f = _file(suffix="120000")
+    await _seed_files(integration_db, f)
+
+    download, decode = _patch_download_and_decode()
+    with download, decode:
+        await materialise_unmaterialised_once(
+            db=integration_db,
+            s3_client=object(),
+            target_root=tmp_path,
+            product=PRODUCT,
+            level=LEVEL,
+        )
+
+    async def stale_candidate_scan(*_args: Any, **_kwargs: Any) -> tuple[MrmsFile, ...]:
+        return (f,)
+
+    monkeypatch.setattr(
+        mrms_materialise_poll,
+        "find_unmaterialised_files",
+        stale_candidate_scan,
+    )
+    publisher = InMemoryMrmsGridPublisher()
+    download, decode = _patch_download_and_decode()
+    with download, decode:
+        await materialise_unmaterialised_once(
+            db=integration_db,
+            s3_client=object(),
+            target_root=tmp_path,
+            product=PRODUCT,
+            level=LEVEL,
+            publisher=publisher,
+        )
+
+    assert publisher.published_keys == ()
+
+
+async def test_publishes_when_existing_catalog_locator_really_changes(
+    integration_db: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The no-op gate must still publish a real catalog update."""
+    f = _file(suffix="120000")
+    await _seed_files(integration_db, f)
+
+    download, decode = _patch_download_and_decode()
+    with download, decode:
+        await materialise_unmaterialised_once(
+            db=integration_db,
+            s3_client=object(),
+            target_root=tmp_path,
+            product=PRODUCT,
+            level=LEVEL,
+        )
+
+    async def stale_candidate_scan(*_args: Any, **_kwargs: Any) -> tuple[MrmsFile, ...]:
+        return (f,)
+
+    monkeypatch.setattr(
+        mrms_materialise_poll,
+        "find_unmaterialised_files",
+        stale_candidate_scan,
+    )
+    changed_da = xr.DataArray(
+        np.arange(30, dtype=np.float32).reshape(5, 6),
+        dims=("latitude", "longitude"),
+        name="reflectivity",
+    )
+    publisher = InMemoryMrmsGridPublisher()
+    download, decode = _patch_download_and_decode(da=changed_da)
+    with download, decode:
+        await materialise_unmaterialised_once(
+            db=integration_db,
+            s3_client=object(),
+            target_root=tmp_path,
+            product=PRODUCT,
+            level=LEVEL,
+            publisher=publisher,
+        )
+
+    assert publisher.published_keys == (f.key,)
 
 
 async def test_does_not_publish_when_decode_fails(integration_db: Database, tmp_path: Path) -> None:
