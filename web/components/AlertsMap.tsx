@@ -939,15 +939,20 @@ export function AlertsMap({
     const map = mapRef.current;
     const framesActive = (effectiveFrames?.length ?? 0) > 0;
 
-    const hideAllFrameLayers = () => {
+    const hideAllFrameLayers = (clearCommittedFrame: boolean) => {
       for (const fileKey of frameSourceKeysRef.current) {
         setLayerVisibility(map, frameLayerId(fileKey), false);
       }
-      visibleFrameKeyRef.current = null;
+      if (clearCommittedFrame) visibleFrameKeyRef.current = null;
     };
 
     if (!framesActive || !showRadar || radarFileKey === null) {
-      hideAllFrameLayers();
+      // A visibility-only toggle must not forget the last frame that passed
+      // exact-cohort validation. If a replacement is still incomplete when
+      // radar is re-enabled, that committed frame remains the safe fallback.
+      // Map teardown clears the ref separately; inactive frame mode has no
+      // source that can remain a valid fallback, so clear it only there.
+      hideAllFrameLayers(!framesActive);
       if (framesActive) setLayerVisibility(map, RADAR_LAYER_ID, false);
       return;
     }
