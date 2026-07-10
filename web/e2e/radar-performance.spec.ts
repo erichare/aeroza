@@ -34,14 +34,26 @@ interface TileRequest {
   z: number;
 }
 
+interface LatestPointerFixture {
+  fileKey: string;
+  validAt: string;
+  product: string;
+  level: string;
+  completedFileKeys?: ReadonlyArray<unknown>;
+}
+
 interface RadarMocksOptions {
   grids?: ReadonlyArray<GridFixture>;
   latestFileKey?: string;
-  completedFileKeys?: ReadonlyArray<string>;
+  completedFileKeys?: ReadonlyArray<unknown>;
+  latestPointer?: (
+    requestNumber: number,
+  ) => LatestPointerFixture | Promise<LatestPointerFixture>;
   latestDelayMs?: number;
   gridsDelayMs?: number;
   onApiTile?: (url: string) => void;
   onStaticTile?: (request: TileRequest) => void;
+  staticTileDelayMs?: (request: TileRequest) => number;
   staticTileStatus?: (request: TileRequest) => number;
   staticTileBody?: (request: TileRequest) => Buffer;
 }
@@ -61,6 +73,45 @@ function grid(fileKey: string, ageMinutes: number): GridFixture {
     nbytes: 98_000_000,
     materialisedAt: validAt,
   };
+}
+
+function pointer(
+  frame: GridFixture,
+  completedFileKeys: ReadonlyArray<unknown>,
+): LatestPointerFixture {
+  return {
+    fileKey: frame.fileKey,
+    validAt: frame.validAt,
+    product: frame.product,
+    level: frame.level,
+    completedFileKeys,
+  };
+}
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+} {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((onResolve) => {
+    resolve = onResolve;
+  });
+  return { promise, resolve };
+}
+
+async function scheduleOneRadarRefresh(
+  page: Page,
+  fireAfterMs = 200,
+): Promise<void> {
+  await page.addInitScript((delayMs: number) => {
+    const originalSetInterval = window.setInterval.bind(window);
+    window.setInterval = ((handler: TimerHandler, timeout?: number) => {
+      if (timeout === 30_000) {
+        return window.setTimeout(handler, delayMs);
+      }
+      return originalSetInterval(handler, timeout);
+    }) as typeof window.setInterval;
+  }, fireAfterMs);
 }
 
 function parseStaticTile(url: string): TileRequest | null {
@@ -87,6 +138,7 @@ async function installRadarMocks(
   const grids = options.grids ?? [grid("ready", 2)];
   const latestFileKey = options.latestFileKey ?? grids.at(-1)?.fileKey ?? "ready";
   const latestGrid = grids.find((item) => item.fileKey === latestFileKey);
+  let latestRequestCount = 0;
 
   await page.route("https://tiles.openfreemap.org/styles/positron", (route) =>
     route.fulfill({
@@ -126,20 +178,24 @@ async function installRadarMocks(
   await page.route(`${RADAR_ORIGIN}/**`, async (route) => {
     const url = route.request().url();
     if (new URL(url).pathname === "/latest.json") {
+      latestRequestCount += 1;
       if (options.latestDelayMs) {
         await new Promise((resolve) => setTimeout(resolve, options.latestDelayMs));
       }
+      const latestPointer = options.latestPointer
+        ? await options.latestPointer(latestRequestCount)
+        : {
+            fileKey: latestFileKey,
+            validAt: latestGrid?.validAt ?? new Date().toISOString(),
+            product: latestGrid?.product ?? "MergedReflectivityComposite",
+            level: latestGrid?.level ?? "00.50",
+            ...(options.completedFileKeys
+              ? { completedFileKeys: options.completedFileKeys }
+              : {}),
+          };
       await route.fulfill({
         contentType: "application/json",
-        json: {
-          fileKey: latestFileKey,
-          validAt: latestGrid?.validAt ?? new Date().toISOString(),
-          product: latestGrid?.product ?? "MergedReflectivityComposite",
-          level: latestGrid?.level ?? "00.50",
-          ...(options.completedFileKeys
-            ? { completedFileKeys: options.completedFileKeys }
-            : {}),
-        },
+        json: latestPointer,
       });
       return;
     }
@@ -150,6 +206,10 @@ async function installRadarMocks(
       return;
     }
     options.onStaticTile?.(tile);
+    const delayMs = options.staticTileDelayMs?.(tile) ?? 0;
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
     const status = options.staticTileStatus?.(tile) ?? 200;
     if (status !== 200) {
       await route.fulfill({ status, body: "missing tile" });
@@ -293,6 +353,7 @@ test.describe("radar tile performance regressions", () => {
     await installRadarMocks(page, {
       grids: frames,
       latestFileKey: "frame-next",
+      completedFileKeys: frames.map((frame) => frame.fileKey),
       onStaticTile: (request) => requests.push(request),
     });
     await page.goto("/map");
@@ -327,6 +388,7 @@ test.describe("radar tile performance regressions", () => {
     await installRadarMocks(page, {
       grids: frames,
       latestFileKey: "frame-next",
+      completedFileKeys: frames.map((frame) => frame.fileKey),
       onStaticTile: (request) => requests.push(request),
     });
     await page.goto("/map");
@@ -367,6 +429,7 @@ test.describe("radar tile performance regressions", () => {
     await installRadarMocks(page, {
       grids: frames,
       latestFileKey: "frame-good",
+      completedFileKeys: frames.map((frame) => frame.fileKey),
       staticTileStatus: (request) =>
         request.fileKey === "frame-missing" ? 404 : 200,
       staticTileBody: () => RED_PNG,
@@ -396,6 +459,7 @@ test.describe("radar tile performance regressions", () => {
     await installRadarMocks(page, {
       grids: frames,
       latestFileKey: "ready-latest",
+      completedFileKeys: ["ready-old", "ready-latest"],
       onStaticTile: (request) => requests.push(request),
     });
     await page.goto("/map");
@@ -446,6 +510,32 @@ test.describe("radar tile performance regressions", () => {
     ).toEqual([]);
   });
 
+  test("keeps the pointer's primary key when its completion manifest is malformed", async ({
+    page,
+  }) => {
+    const frames = [grid("completed-old", 8), grid("completed-primary", 4)];
+    const requests: TileRequest[] = [];
+    await installRadarMocks(page, {
+      grids: frames,
+      latestFileKey: "completed-primary",
+      completedFileKeys: ["completed-old", "completed-old", null, 42],
+      onStaticTile: (request) => requests.push(request),
+    });
+    await page.goto("/map");
+    await waitForMap(page);
+
+    const loopButton = page.getByRole("button", { name: /loop 1h/i });
+    await expect(loopButton).toBeEnabled();
+    requests.length = 0;
+    await loopButton.click();
+    await page.getByRole("tab", { name: "8×" }).click();
+    await page.waitForTimeout(700);
+
+    expect(
+      requests.some((request) => request.fileKey === "completed-primary"),
+    ).toBe(true);
+  });
+
   test("keeps the last-known-good frame when only part of its replacement loads", async ({
     page,
   }) => {
@@ -481,6 +571,316 @@ test.describe("radar tile performance regressions", () => {
     await page.waitForTimeout(500);
 
     expect(await redPixelRatio(page, canvas)).toBeGreaterThan(0.5);
+  });
+
+  test("eventually promotes a valid live replacement that finishes after the five-second guard", async ({
+    page,
+  }) => {
+    test.setTimeout(25_000);
+    const current = grid("slow-current", 4);
+    const replacement = grid("slow-replacement", 2);
+    const allowReplacement = deferred<void>();
+    const requests: TileRequest[] = [];
+
+    // Trigger exactly one pointer refresh. Keeping it one-shot is important:
+    // the replacement must recover on its own rather than waiting for another
+    // latest.json response to retrigger the React effect.
+    await scheduleOneRadarRefresh(page);
+    await installRadarMocks(page, {
+      grids: [current, replacement],
+      latestPointer: async (requestNumber) => {
+        if (requestNumber === 1) {
+          return pointer(current, [current.fileKey, replacement.fileKey]);
+        }
+        await allowReplacement.promise;
+        return pointer(replacement, [current.fileKey, replacement.fileKey]);
+      },
+      onStaticTile: (request) => requests.push(request),
+      staticTileDelayMs: (request) =>
+        request.fileKey === replacement.fileKey ? 5_400 : 0,
+      staticTileBody: (request) =>
+        request.fileKey === replacement.fileKey ? RED_PNG : TRANSPARENT_PNG,
+    });
+
+    await page.goto("/map");
+    const canvas = await waitForMap(page);
+    await expect
+      .poll(
+        () => requests.some((request) => request.fileKey === current.fileKey),
+        { timeout: 10_000 },
+      )
+      .toBe(true);
+    expect(await redPixelRatio(page, canvas)).toBeLessThan(0.1);
+
+    allowReplacement.resolve();
+    await expect
+      .poll(
+        () =>
+          requests.some((request) => request.fileKey === replacement.fileKey),
+        { timeout: 3_000 },
+      )
+      .toBe(true);
+
+    await expect
+      .poll(() => redPixelRatio(page, canvas), {
+        timeout: 13_000,
+        intervals: [250, 500],
+      })
+      .toBeGreaterThan(0.5);
+  });
+
+  test("preserves fast cached tiles while the slow half of a valid frame retries", async ({
+    page,
+  }) => {
+    test.setTimeout(25_000);
+    const current = grid("mixed-current", 4);
+    const replacement = grid("mixed-replacement", 2);
+    const allowReplacement = deferred<void>();
+
+    await scheduleOneRadarRefresh(page);
+    await installRadarMocks(page, {
+      grids: [current, replacement],
+      latestPointer: async (requestNumber) => {
+        if (requestNumber === 1) {
+          return pointer(current, [current.fileKey, replacement.fileKey]);
+        }
+        await allowReplacement.promise;
+        return pointer(replacement, [current.fileKey, replacement.fileKey]);
+      },
+      staticTileDelayMs: (request) =>
+        request.fileKey === replacement.fileKey &&
+        (request.x + request.y) % 2 !== 0
+          ? 5_400
+          : 0,
+      staticTileBody: (request) =>
+        request.fileKey === replacement.fileKey ? RED_PNG : TRANSPARENT_PNG,
+    });
+
+    await page.goto("/map");
+    const canvas = await waitForMap(page);
+    expect(await redPixelRatio(page, canvas)).toBeLessThan(0.1);
+
+    allowReplacement.resolve();
+    await expect
+      .poll(() => redPixelRatio(page, canvas), {
+        timeout: 14_000,
+        intervals: [250, 500],
+      })
+      .toBeGreaterThan(0.5);
+  });
+
+  test("re-baselines a slow replacement when the viewport moves during retry", async ({
+    page,
+  }) => {
+    test.setTimeout(30_000);
+    const current = grid("moving-current", 4);
+    const replacement = grid("moving-replacement", 2);
+    const allowReplacement = deferred<void>();
+    const requests: TileRequest[] = [];
+    let initialReplacementZoom: number | null = null;
+
+    await scheduleOneRadarRefresh(page);
+    await installRadarMocks(page, {
+      grids: [current, replacement],
+      latestPointer: async (requestNumber) => {
+        if (requestNumber === 1) {
+          return pointer(current, [current.fileKey, replacement.fileKey]);
+        }
+        await allowReplacement.promise;
+        return pointer(replacement, [current.fileKey, replacement.fileKey]);
+      },
+      onStaticTile: (request) => requests.push(request),
+      staticTileDelayMs: (request) => {
+        if (request.fileKey !== replacement.fileKey) return 0;
+        initialReplacementZoom ??= request.z;
+        if (request.z === initialReplacementZoom) return 5_400;
+        return (request.x + request.y) % 2 === 0 ? 0 : 5_400;
+      },
+      staticTileBody: (request) =>
+        request.fileKey === replacement.fileKey ? RED_PNG : TRANSPARENT_PNG,
+    });
+
+    await page.goto("/map");
+    const canvas = await waitForMap(page);
+    allowReplacement.resolve();
+    await expect
+      .poll(
+        () =>
+          requests.some((request) => request.fileKey === replacement.fileKey),
+        { timeout: 3_000 },
+      )
+      .toBe(true);
+
+    // Cross the first guard, then change the requested tile cohort while the
+    // replacement is in its retry window.
+    await page.waitForTimeout(5_200);
+    await zoomInMap(page, 1);
+
+    // Re-baselining must not itself commit the candidate. Its original slow
+    // requests are finishing now, but the new viewport cohort still has to
+    // validate behind the last-known-good frame.
+    await page.waitForTimeout(500);
+    expect(await redPixelRatio(page, canvas)).toBeLessThan(0.1);
+
+    await expect
+      .poll(() => redPixelRatio(page, canvas), {
+        timeout: 14_000,
+        intervals: [250, 500],
+      })
+      .toBeGreaterThan(0.5);
+  });
+
+  test("does not promote a partial frame when its missing tile aborts at the timeout", async ({
+    page,
+  }) => {
+    test.setTimeout(25_000);
+    const current = grid("abort-current", 4);
+    const partial = grid("abort-partial", 2);
+    const allowPartial = deferred<void>();
+    const partialStatus = (request: TileRequest): number =>
+      (request.x + request.y) % 2 === 0 ? 200 : 404;
+
+    await scheduleOneRadarRefresh(page);
+    await installRadarMocks(page, {
+      grids: [current, partial],
+      latestPointer: async (requestNumber) => {
+        if (requestNumber === 1) {
+          return pointer(current, [current.fileKey, partial.fileKey]);
+        }
+        await allowPartial.promise;
+        return pointer(partial, [current.fileKey, partial.fileKey]);
+      },
+      staticTileDelayMs: (request) =>
+        request.fileKey === partial.fileKey && partialStatus(request) === 404
+          ? 5_400
+          : 0,
+      staticTileStatus: (request) =>
+        request.fileKey === partial.fileKey ? partialStatus(request) : 200,
+      staticTileBody: (request) =>
+        request.fileKey === current.fileKey ? RED_PNG : TRANSPARENT_PNG,
+    });
+
+    await page.goto("/map");
+    const canvas = await waitForMap(page);
+    await expect
+      .poll(() => redPixelRatio(page, canvas), { timeout: 10_000 })
+      .toBeGreaterThan(0.5);
+
+    allowPartial.resolve();
+    // The delayed 404 crosses the first 5-second guard. Once it settles, the
+    // original red frame must still be the committed visible frame.
+    await page.waitForTimeout(6_500);
+    expect(await redPixelRatio(page, canvas)).toBeGreaterThan(0.5);
+  });
+
+  test("ignores an older overlapping pointer response on the map, including its completion manifest", async ({
+    page,
+  }) => {
+    const old = grid("pointer-old", 8);
+    const staleOnly = grid("pointer-stale-only", 6);
+    const latest = grid("pointer-latest", 2);
+    const delayedOld = deferred<LatestPointerFixture>();
+    const requests: TileRequest[] = [];
+
+    await scheduleOneRadarRefresh(page);
+    await installRadarMocks(page, {
+      grids: [old, staleOnly, latest],
+      latestPointer: (requestNumber) =>
+        requestNumber === 1
+          ? delayedOld.promise
+          : pointer(latest, [old.fileKey, latest.fileKey]),
+      onStaticTile: (request) => requests.push(request),
+    });
+
+    await page.goto("/map");
+    await waitForMap(page);
+    await expect
+      .poll(
+        () => requests.some((request) => request.fileKey === latest.fileKey),
+        { timeout: 10_000 },
+      )
+      .toBe(true);
+
+    requests.length = 0;
+    delayedOld.resolve(pointer(old, [old.fileKey, staleOnly.fileKey]));
+    await page.waitForTimeout(1_200);
+    const pointerRegressed = requests.some(
+      (request) => request.fileKey === old.fileKey,
+    );
+
+    requests.length = 0;
+    const loopButton = page.getByRole("button", { name: /loop 1h/i });
+    await expect(loopButton).toBeEnabled();
+    await loopButton.click();
+    await page.getByRole("tab", { name: "8×" }).click();
+    await page.waitForTimeout(900);
+    const manifestRegressed = requests.some(
+      (request) => request.fileKey === staleOnly.fileKey,
+    );
+
+    expect({ pointerRegressed, manifestRegressed }).toEqual({
+      pointerRegressed: false,
+      manifestRegressed: false,
+    });
+  });
+
+  test("does not shrink a completed-frame manifest at the same pointer timestamp", async ({
+    page,
+  }) => {
+    const completedOld = grid("same-pointer-completed-old", 8);
+    const latest = grid("same-pointer-latest", 2);
+
+    await scheduleOneRadarRefresh(page);
+    await installRadarMocks(page, {
+      grids: [completedOld, latest],
+      latestPointer: (requestNumber) =>
+        requestNumber === 1
+          ? pointer(latest, [completedOld.fileKey, latest.fileKey])
+          : pointer(latest, [latest.fileKey]),
+    });
+
+    await page.goto("/map");
+    await waitForMap(page);
+    // Wait until the deliberately smaller same-high-water response lands.
+    await page.waitForTimeout(700);
+
+    await expect(page.getByRole("button", { name: /loop 1h/i })).toBeEnabled();
+  });
+
+  test("ignores an older overlapping pointer response on the homepage hero", async ({
+    page,
+  }) => {
+    const old = grid("hero-pointer-old", 8);
+    const latest = grid("hero-pointer-latest", 2);
+    const delayedOld = deferred<LatestPointerFixture>();
+    const requests: TileRequest[] = [];
+
+    await scheduleOneRadarRefresh(page);
+    await installRadarMocks(page, {
+      grids: [old, latest],
+      latestPointer: (requestNumber) =>
+        requestNumber === 1
+          ? delayedOld.promise
+          : pointer(latest, [old.fileKey, latest.fileKey]),
+      onStaticTile: (request) => requests.push(request),
+    });
+
+    await page.goto("/");
+    await waitForMap(page);
+    await expect
+      .poll(
+        () => requests.some((request) => request.fileKey === latest.fileKey),
+        { timeout: 10_000 },
+      )
+      .toBe(true);
+
+    requests.length = 0;
+    delayedOld.resolve(pointer(old, [old.fileKey]));
+    await page.waitForTimeout(1_200);
+
+    expect(
+      requests.filter((request) => request.fileKey === old.fileKey),
+    ).toEqual([]);
   });
 
   test("allows latest.json to use its short HTTP cache policy", async ({ page }) => {

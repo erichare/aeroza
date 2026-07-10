@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from typing import Any
 
 import pytest
@@ -100,6 +101,41 @@ async def test_drive_runs_consumer_until_stopper_fires(
     assert captured["kwargs"]["lru_cache"] is lru
     assert captured["kwargs"]["zooms"] == (2,)
     assert captured["kwargs"]["formats"] == ("webp",)
+
+
+async def test_drive_propagates_consumer_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dead consumer must terminate the process so Railway can restart it."""
+
+    async def failing_consumer(**_kwargs: Any) -> None:
+        raise RuntimeError("latest pointer read failed")
+
+    monkeypatch.setattr(prewarm_tiles, "run_prewarm_consumer", failing_consumer)
+    monkeypatch.setattr(
+        prewarm_tiles,
+        "_install_signal_handlers",
+        lambda _stopper: None,
+    )
+
+    drive_task = asyncio.create_task(
+        prewarm_tiles._drive(
+            subscriber=InMemoryMrmsGridSubscriber(),
+            r2_client=None,
+            lru_cache=TilePngCache(),
+            zooms=(2,),
+            formats=("webp",),
+        )
+    )
+    try:
+        done, _pending = await asyncio.wait({drive_task}, timeout=0.1)
+        assert drive_task in done, "consumer failure left the service alive"
+        with pytest.raises(RuntimeError, match="latest pointer read failed"):
+            await drive_task
+    finally:
+        drive_task.cancel()
+        with suppress(asyncio.CancelledError, RuntimeError):
+            await drive_task
 
 
 async def test_run_falls_back_to_lru_when_r2_missing(

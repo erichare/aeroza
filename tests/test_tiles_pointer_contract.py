@@ -10,17 +10,19 @@ grid pinned while naming the exact file keys that really completed.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 from collections.abc import Iterable
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from botocore.exceptions import ClientError
 
 import aeroza.tiles.prewarm as prewarm_module
 from aeroza.ingest.mrms_zarr import MrmsGridLocator
 from aeroza.stream.subscriber import InMemoryMrmsGridSubscriber
-from aeroza.tiles.prewarm import PrewarmStats, run_prewarm_consumer
+from aeroza.tiles.prewarm import PrewarmStats, _LatestGridMailbox, run_prewarm_consumer
 from aeroza.tiles.r2 import R2Client
 
 pytestmark = pytest.mark.unit
@@ -72,6 +74,34 @@ class _PointerRecordingR2:
         )
 
 
+class _RestartPointerR2(_PointerRecordingR2):
+    """Fake whose bucket already contains a newer completion pointer."""
+
+    def __init__(self, existing_pointer: dict[str, Any]) -> None:
+        super().__init__()
+        self.existing_pointer = existing_pointer
+
+    async def get_latest_pointer(self) -> dict[str, Any]:
+        return self.existing_pointer
+
+
+class _FailingReadR2(_PointerRecordingR2):
+    async def get_latest_pointer(self) -> dict[str, Any]:
+        raise OSError("temporary R2 read failure")
+
+
+class _FailOncePointerR2(_PointerRecordingR2):
+    def __init__(self) -> None:
+        super().__init__()
+        self.put_attempts = 0
+
+    async def put_latest_pointer(self, **kwargs: Any) -> None:
+        self.put_attempts += 1
+        if self.put_attempts == 1:
+            raise OSError("temporary pointer PUT failure")
+        await super().put_latest_pointer(**kwargs)
+
+
 async def _wait_for_pointer_count(fake: _PointerRecordingR2, count: int) -> None:
     deadline = asyncio.get_running_loop().time() + 1.0
     while len(fake.pointer_calls) < count:
@@ -80,10 +110,10 @@ async def _wait_for_pointer_count(fake: _PointerRecordingR2, count: int) -> None
         await asyncio.sleep(0)
 
 
-async def test_latest_pointer_does_not_move_backward_when_older_grid_finishes_later(
+async def test_consumer_does_not_render_or_regress_to_older_late_arrival(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A late completion may enrich the manifest but cannot lower latest."""
+    """Once a newer grid completes, stale backlog work is discarded."""
 
     async def complete_grid(*_args: object, **_kwargs: object) -> PrewarmStats:
         return PrewarmStats(rendered=1, failed=0, skipped_existing=0)
@@ -111,7 +141,171 @@ async def test_latest_pointer_does_not_move_backward_when_older_grid_finishes_la
 
     final_pointer = fake.pointer_calls[-1]
     assert final_pointer["file_key"] == newer.file_key
-    assert set(final_pointer["completed_file_keys"]) == {newer.file_key, older.file_key}
+    assert final_pointer["completed_file_keys"] == [newer.file_key]
+
+
+async def test_consumer_seeds_monotonic_pointer_from_existing_r2_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker restart must not replace an existing newer pointer with old work."""
+
+    async def complete_grid(*_args: object, **_kwargs: object) -> PrewarmStats:
+        raise AssertionError("older backlog grid must not be rendered after restart")
+
+    monkeypatch.setattr(prewarm_module, "prewarm_tiles_for_grid", complete_grid)
+    newer = _locator("20260604-172442")
+    older = _locator("20260604-172242")
+    fake = _RestartPointerR2(
+        {
+            "fileKey": newer.file_key,
+            "validAt": "2026-06-04T17:24:42+00:00",
+            "product": "MergedReflectivityComposite",
+            "level": "00.50",
+            "completedFileKeys": [newer.file_key],
+        }
+    )
+    subscriber = InMemoryMrmsGridSubscriber()
+    consumer = asyncio.create_task(
+        run_prewarm_consumer(
+            subscriber=subscriber,
+            r2_client=fake,  # type: ignore[arg-type]
+            zooms=(0,),
+            formats=("webp",),
+        )
+    )
+
+    await subscriber.wait_for_subscriber_count(1)
+    await subscriber.push(older)
+    await subscriber.close()
+    await asyncio.wait_for(consumer, timeout=1.0)
+
+    # The existing latest.json remains authoritative; no stale rewrite occurs.
+    assert fake.pointer_calls == []
+
+
+async def test_mailbox_keeps_newest_valid_time_when_events_arrive_out_of_order() -> None:
+    mailbox = _LatestGridMailbox()
+    newer = _locator("20260604-172442")
+    older = _locator("20260604-172242")
+
+    mailbox.put(newer)
+    mailbox.put(older)
+
+    item = await mailbox.get()
+    assert item is not None
+    assert item[0].file_key == newer.file_key
+    assert item[1] == 1
+
+
+async def test_mailbox_does_not_redeliver_stale_grid_after_newer_item_was_taken() -> None:
+    mailbox = _LatestGridMailbox()
+    newer = _locator("20260604-172442")
+    older = _locator("20260604-172242")
+
+    mailbox.put(newer)
+    first = await mailbox.get()
+    assert first is not None and first[0].file_key == newer.file_key
+
+    mailbox.put(older)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(mailbox.get(), timeout=0.02)
+
+
+async def test_consumer_fails_closed_when_existing_pointer_cannot_be_read() -> None:
+    subscriber = InMemoryMrmsGridSubscriber()
+
+    with pytest.raises(OSError, match="temporary R2 read failure"):
+        await asyncio.wait_for(
+            run_prewarm_consumer(
+                subscriber=subscriber,
+                r2_client=_FailingReadR2(),  # type: ignore[arg-type]
+                zooms=(0,),
+                formats=("webp",),
+            ),
+            timeout=0.1,
+        )
+
+    assert subscriber.subscriber_count == 0
+
+
+async def test_consumer_reconciles_and_retries_latest_catalog_grid_without_nats_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The database backstop repairs both a missed event and a failed attempt."""
+    locator = _locator("20260604-172442")
+    attempts = 0
+
+    async def fail_once_then_complete(
+        *_args: object,
+        **_kwargs: object,
+    ) -> PrewarmStats:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return PrewarmStats(rendered=0, failed=1, skipped_existing=0)
+        return PrewarmStats(rendered=1, failed=0, skipped_existing=0)
+
+    async def load_latest_catalog_grid() -> tuple[MrmsGridLocator, ...]:
+        return (locator,)
+
+    monkeypatch.setattr(
+        prewarm_module,
+        "prewarm_tiles_for_grid",
+        fail_once_then_complete,
+    )
+    fake = _PointerRecordingR2()
+    consumer = asyncio.create_task(
+        run_prewarm_consumer(
+            subscriber=InMemoryMrmsGridSubscriber(),
+            r2_client=fake,  # type: ignore[arg-type]
+            zooms=(0,),
+            formats=("webp",),
+            catalog_loader=load_latest_catalog_grid,
+            reconcile_interval_s=0.01,
+        )
+    )
+    try:
+        await _wait_for_pointer_count(fake, 1)
+    finally:
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+
+    assert attempts >= 2
+    assert fake.pointer_calls[-1]["file_key"] == locator.file_key
+
+
+async def test_catalog_reconciliation_retries_failed_latest_pointer_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Complete tiles are not enough: a failed public pointer must retry."""
+    locator = _locator("20260604-172442")
+
+    async def complete_grid(*_args: object, **_kwargs: object) -> PrewarmStats:
+        return PrewarmStats(rendered=1, failed=0, skipped_existing=0)
+
+    async def load_latest_catalog_grid() -> tuple[MrmsGridLocator, ...]:
+        return (locator,)
+
+    monkeypatch.setattr(prewarm_module, "prewarm_tiles_for_grid", complete_grid)
+    fake = _FailOncePointerR2()
+    consumer = asyncio.create_task(
+        run_prewarm_consumer(
+            subscriber=InMemoryMrmsGridSubscriber(),
+            r2_client=fake,  # type: ignore[arg-type]
+            zooms=(0,),
+            formats=("webp",),
+            catalog_loader=load_latest_catalog_grid,
+            reconcile_interval_s=0.01,
+        )
+    )
+    try:
+        await _wait_for_pointer_count(fake, 1)
+    finally:
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+
+    assert fake.put_attempts >= 2
+    assert fake.pointer_calls[-1]["file_key"] == locator.file_key
 
 
 async def test_latest_pointer_lists_completed_keys_without_implying_coalesced_middle_grid(
@@ -189,3 +383,37 @@ async def test_r2_latest_payload_serializes_exact_completed_file_keys() -> None:
 
     payload = json.loads(fake_client.put_object.call_args.kwargs["Body"])
     assert payload["completedFileKeys"] == [first, latest]
+
+
+async def test_r2_reads_existing_pointer_to_seed_restart_state() -> None:
+    existing = {
+        "fileKey": _file_key("20260604-172442"),
+        "validAt": "2026-06-04T17:24:42+00:00",
+        "product": "MergedReflectivityComposite",
+        "level": "00.50",
+        "completedFileKeys": [
+            _file_key("20260604-172042"),
+            _file_key("20260604-172442"),
+        ],
+    }
+    fake_client = MagicMock()
+    body = io.BytesIO(json.dumps(existing).encode("utf-8"))
+    fake_client.get_object.return_value = {"Body": body}
+    r2 = R2Client(bucket="radar", endpoint="https://r2.example", _client=fake_client)
+
+    pointer = await r2.get_latest_pointer()
+
+    assert pointer == existing
+    assert body.closed
+
+
+async def test_r2_missing_pointer_is_safe_empty_restart_state() -> None:
+    fake_client = MagicMock()
+    fake_client.exceptions.ClientError = ClientError
+    fake_client.get_object.side_effect = ClientError(
+        {"Error": {"Code": "NoSuchKey", "Message": "missing"}},
+        "GetObject",
+    )
+    r2 = R2Client(bucket="radar", endpoint="https://r2.example", _client=fake_client)
+
+    assert await r2.get_latest_pointer() is None
