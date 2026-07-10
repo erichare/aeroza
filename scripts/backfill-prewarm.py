@@ -12,7 +12,7 @@ fileKey. The on-demand write-through (PR #94) eventually fills these
 on first visit, but until then page-loads see a sea of blank tiles.
 
 This script seeds R2 directly: it pulls the latest N rows from
-``/v1/mrms/files``, then walks the CONUS z=2..8 pyramid by hitting
+``/v1/mrms/grids``, then walks the CONUS z=0..6 pyramid by hitting
 the FastAPI cold-render route
 ``/v1/mrms/tiles/{z}/{x}/{y}.png?fileKey=…``. Each request renders a
 tile *and* fires the write-through upload — so the script's only job
@@ -23,9 +23,18 @@ Run after the first prod deploy (or any time R2 has been wiped):
     AEROZA_API_URL=https://api.aeroza.app \\
         python scripts/backfill-prewarm.py --count 12
 
-Per fileKey: ~680 tiles × 1-6s render time / 32-way concurrency ≈
-2-4 minutes wall clock. With 12 fileKeys (~24min back of cache) the
-total backfill is under an hour.
+Per fileKey: exactly 128 tiles at the default bounds and zooms. With
+16-way concurrency this normally completes in well under the old z2..8
+backfill time while matching the live worker's bounded source pyramid.
+
+Completion manifest note: this script fills immutable tile objects but does
+not write ``latest.json``, so historical backfilled keys do not become loop
+frames automatically. To restore them after a bucket wipe, leave/reset the
+pointer, then replay their grid events one at a time from oldest to newest;
+the worker HEAD-checks all 128 objects and publishes each exact completion.
+If a newer pointer already exists, its high-water guard intentionally drops
+older replay events. Without the reset/replay procedure the frontend keeps
+those frames out of its loop instead of assuming completion from timestamps.
 """
 
 from __future__ import annotations
@@ -47,7 +56,7 @@ import httpx
 # misses tiles the worker would have published, or wastes requests
 # rendering tiles the worker would skip.
 CONUS_BBOX: Final[tuple[float, float, float, float]] = (-125.0, 24.0, -66.0, 50.0)
-DEFAULT_ZOOMS: Final[tuple[int, ...]] = (2, 3, 4, 5, 6, 7, 8)
+DEFAULT_ZOOMS: Final[tuple[int, ...]] = (0, 1, 2, 3, 4, 5, 6)
 DEFAULT_COUNT: Final[int] = 6
 DEFAULT_CONCURRENCY: Final[int] = 16
 DEFAULT_TIMEOUT_S: Final[float] = 30.0
@@ -267,7 +276,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_COUNT,
         help=(
             f"Number of recent fileKeys to backfill (default: {DEFAULT_COUNT}). "
-            "Each fileKey is ~680 tiles."
+            "Each fileKey is exactly 128 tiles at the default zooms."
         ),
     )
     parser.add_argument(
@@ -307,7 +316,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TIMEOUT_S,
         help=(
             f"Per-request HTTP timeout in seconds (default: {DEFAULT_TIMEOUT_S}). "
-            "Cold renders at z=8 can take a few seconds, so don't go below 15."
+            "Cold renders can take a few seconds, so don't go below 15."
         ),
     )
     return parser

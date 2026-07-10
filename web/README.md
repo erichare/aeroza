@@ -38,10 +38,13 @@ A Playwright spec at `e2e/map.spec.ts` loads `/map`, waits for the MapLibre styl
 
 ```bash
 make web-dev               # one terminal — keep it running
-npm --prefix web run test:e2e
+NEXT_PUBLIC_AEROZA_TILES_URL=https://radar.test \
+  npm --prefix web run test:e2e
 ```
 
-CI runs the same spec in the `web · Playwright /map smoke` job.
+The test-only tile origin is intercepted by Playwright; no request reaches
+`radar.test`. CI runs the same production-static path in the
+`web · Playwright /map smoke` job.
 
 ## Stack
 

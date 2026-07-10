@@ -9,7 +9,9 @@ contract is "any DataArray in, MrmsGridLocator out".
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -98,15 +100,80 @@ def test_writes_dataarray_and_round_trips(tmp_path: Path) -> None:
     np.testing.assert_array_equal(reopened["reflectivity"].values, da.values)
 
 
-def test_overwrites_existing_zarr_store(tmp_path: Path) -> None:
+def test_repeated_writes_publish_distinct_immutable_zarr_versions(tmp_path: Path) -> None:
+    """Re-materialising a source key must not mutate its published store.
+
+    A database row can still point at the first locator while a replacement is
+    being decoded and committed.  Giving every completed write a new URI keeps
+    that already-published locator readable and byte-stable through the handoff.
+    """
     file_key = "x.grib2.gz"
-    write_dataarray_to_zarr(_synthetic_da(), target_root=tmp_path, file_key=file_key)
+    first_data = _synthetic_da()
+    first = write_dataarray_to_zarr(first_data, target_root=tmp_path, file_key=file_key)
     second = _synthetic_da().rename("reflectivity") * 2.0
     second.name = "reflectivity"  # double-check the name survives the multiply
-    locator = write_dataarray_to_zarr(second, target_root=tmp_path, file_key=file_key)
+    replacement = write_dataarray_to_zarr(second, target_root=tmp_path, file_key=file_key)
 
-    reopened = xr.open_zarr(locator.zarr_uri)
-    np.testing.assert_array_equal(reopened["reflectivity"].values, second.values)
+    assert replacement.zarr_uri != first.zarr_uri
+    assert Path(first.zarr_uri).is_dir()
+    assert Path(replacement.zarr_uri).is_dir()
+    np.testing.assert_array_equal(
+        xr.open_zarr(first.zarr_uri)["reflectivity"].values,
+        first_data.values,
+    )
+    np.testing.assert_array_equal(
+        xr.open_zarr(replacement.zarr_uri)["reflectivity"].values,
+        second.values,
+    )
+
+
+def test_stages_zarr_in_unique_sibling_then_atomically_replaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each immutable version is staged privately before it is published."""
+    file_key = "x.grib2.gz"
+    logical_path = zarr_path_for(tmp_path, file_key)
+    staged_paths: list[Path] = []
+    replacements: list[tuple[Path, Path]] = []
+    published_paths: list[Path] = []
+
+    real_to_zarr = xr.DataArray.to_zarr
+    real_replace = os.replace
+
+    def observe_to_zarr(self: xr.DataArray, store: Any, *args: Any, **kwargs: Any) -> Any:
+        staged_paths.append(Path(store))
+        return real_to_zarr(self, store, *args, **kwargs)
+
+    def observe_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        src_path = Path(src)
+        dst_path = Path(dst)
+        if src_path in staged_paths:
+            replacements.append((src_path, dst_path))
+        real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(xr.DataArray, "to_zarr", observe_to_zarr)
+    monkeypatch.setattr(os, "replace", observe_replace)
+
+    for _ in range(2):
+        locator = write_dataarray_to_zarr(
+            _synthetic_da(),
+            target_root=tmp_path,
+            file_key=file_key,
+        )
+        published_paths.append(Path(locator.zarr_uri))
+
+    assert len(staged_paths) == 2
+    assert len(set(staged_paths)) == 2
+    assert len(set(published_paths)) == 2
+    assert all(path.parent == logical_path.parent for path in staged_paths)
+    assert all(path.parent == logical_path.parent for path in published_paths)
+    assert all(
+        staged != published for staged, published in zip(staged_paths, published_paths, strict=True)
+    )
+    assert replacements == list(zip(staged_paths, published_paths, strict=True))
+    assert all(path.is_dir() for path in published_paths)
+    assert all(not path.exists() for path in staged_paths)
 
 
 def test_creates_intermediate_directories(tmp_path: Path) -> None:

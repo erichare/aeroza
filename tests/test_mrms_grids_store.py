@@ -93,19 +93,27 @@ async def test_inserts_new_grid(db_session: AsyncSession, integration_db: Databa
     assert shape == (3500, 7000)
 
 
-async def test_real_update_replaces_locator(
+async def test_semantic_update_replaces_locator(
     db_session: AsyncSession, integration_db: Database
 ) -> None:
     await _seed_file(integration_db)
 
     await upsert_mrms_grid(db_session, _locator(zarr_uri="/var/data/v1.zarr"))
     await db_session.commit()
-    inserted = await upsert_mrms_grid(db_session, _locator(zarr_uri="/var/data/v2.zarr"))
+    inserted = await upsert_mrms_grid(
+        db_session,
+        _locator(
+            zarr_uri="/var/data/v2.zarr",
+            dtype="float64",
+            nbytes=3500 * 7000 * 8,
+        ),
+    )
     await db_session.commit()
     assert inserted is False
 
     row = (await db_session.execute(select(MrmsGridRow))).scalar_one()
     assert row.zarr_uri == "/var/data/v2.zarr"
+    assert row.dtype == "float64"
 
 
 async def test_no_op_upsert_does_not_bump_materialised_at(

@@ -74,8 +74,7 @@ const client = new AerozaClient({ apiBase: API_BASE });
  *
  * Fallback path (``TILES_BASE`` null): returns the legacy on-demand
  * FastAPI route. Same shape today's deployed code uses; lets local
- * dev (no R2) and the materialisation-lag window (first ~30s after
- * a grid lands) still work, just slower.
+ * development without R2 work, just more slowly.
  *
  * ``fileKey`` may contain path separators (real MRMS keys are
  * ``CONUS/MergedReflectivityComposite_00.50/.../...grib2.gz``). We
@@ -102,7 +101,7 @@ export function buildRadarTileUrlTemplate(
  * ``file_key``. Only relevant on the legacy fallback path — the
  * static R2 origin has no "live" URL, every tile is keyed on a
  * concrete fileKey. Callers using ``TILES_BASE`` should poll
- * :func:`fetchMrmsLatest` to resolve the latest fileKey first.
+ * :func:`fetchLatestPrewarmedGrid` to resolve a completed fileKey first.
  */
 export function buildLiveRadarTileUrlTemplate(): string {
   // Cache-bust so MapLibre re-fetches when the materialiser produces a
@@ -155,14 +154,66 @@ export async function fetchMrmsLatest(opts: {
  *
  * Returns ``null`` when the static origin isn't configured (local dev → the
  * on-demand API tile route already handles freshness) or the pointer is
- * missing/unreadable (cold bucket, pre-deploy). Callers fall back to the
- * newest catalog grid in that case — same behaviour as before this existed.
+ * missing/unreadable (cold bucket, pre-deploy). Static-origin callers wait
+ * for a completed key; local callers retain the on-demand fallback.
  */
 export interface LatestPrewarmedGrid {
   fileKey: string;
   validAt: string;
   product: string;
   level: string;
+  /**
+   * Exact set of grid keys whose complete tile pyramids are published.
+   * Legacy pointers without the manifest are parsed as ``[fileKey]`` so we
+   * never infer skipped/coalesced completions from timestamps.
+   */
+  completedFileKeys: ReadonlyArray<string>;
+}
+
+/**
+ * Keep a completed-pyramid pointer monotonic when a CDN or overlapping poll
+ * returns an older object after a newer one has already been applied.
+ */
+export function preferNewerPrewarmedGrid(
+  current: LatestPrewarmedGrid | null,
+  candidate: LatestPrewarmedGrid,
+): LatestPrewarmedGrid {
+  if (current === null) return candidate;
+  const currentValidAt = Date.parse(current.validAt);
+  const candidateValidAt = Date.parse(candidate.validAt);
+  if (Number.isFinite(currentValidAt)) {
+    if (
+      !Number.isFinite(candidateValidAt) ||
+      candidateValidAt < currentValidAt
+    ) {
+      return current;
+    }
+  } else if (!Number.isFinite(candidateValidAt)) {
+    // Malformed legacy metadata cannot establish an ordering. Preserve the
+    // first completed key instead of allowing arbitrary response order to
+    // move the UI between incomparable pointers.
+    if (candidate.fileKey !== current.fileKey) return current;
+  }
+
+  const sameHighWater =
+    candidateValidAt === currentValidAt ||
+    (!Number.isFinite(currentValidAt) && !Number.isFinite(candidateValidAt));
+  if (sameHighWater) {
+    if (candidate.fileKey !== current.fileKey) return current;
+    // The high-water fileKey stays fixed while late older frames finish and
+    // extend completedFileKeys. A cached same-timestamp response may contain
+    // an earlier, smaller manifest; unioning makes completion monotonic too.
+    return {
+      ...candidate,
+      completedFileKeys: [
+        ...new Set([
+          ...current.completedFileKeys,
+          ...candidate.completedFileKeys,
+        ]),
+      ],
+    };
+  }
+  return candidate;
 }
 
 export async function fetchLatestPrewarmedGrid(): Promise<LatestPrewarmedGrid | null> {
@@ -170,23 +221,33 @@ export async function fetchLatestPrewarmedGrid(): Promise<LatestPrewarmedGrid | 
   try {
     const response = await fetch(`${TILES_BASE}/latest.json`, {
       headers: { Accept: "application/json" },
-      // The object carries a short max-age; skip the browser's HTTP cache so
-      // polling always revalidates against the (edge-cached) origin.
-      cache: "no-store",
     });
     if (!response.ok) return null;
     const data = (await response.json()) as Partial<LatestPrewarmedGrid>;
     if (typeof data?.fileKey !== "string" || data.fileKey.length === 0) {
       return null;
     }
+    const completedFileKeys = new Set<string>();
+    if (Array.isArray(data.completedFileKeys)) {
+      for (const fileKey of data.completedFileKeys) {
+        if (typeof fileKey === "string" && fileKey.length > 0) {
+          completedFileKeys.add(fileKey);
+        }
+      }
+    }
+    // ``fileKey`` was validated above and is the one completion every
+    // pointer can prove. Keep it even when a malformed manifest is empty,
+    // duplicated, or accidentally omits the primary entry.
+    completedFileKeys.add(data.fileKey);
     return {
       fileKey: data.fileKey,
       validAt: typeof data.validAt === "string" ? data.validAt : "",
       product: typeof data.product === "string" ? data.product : "",
       level: typeof data.level === "string" ? data.level : "",
+      completedFileKeys: [...completedFileKeys],
     };
   } catch {
-    // Network error / bad JSON → fall back to the catalog path.
+    // Network error / bad JSON → keep the caller's last completed pin.
     return null;
   }
 }

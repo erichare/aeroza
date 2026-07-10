@@ -6,10 +6,10 @@
 #   mrms         MRMS file-catalog poller — pulls grib2 manifests from NOAA S3
 #   materialise  GRIB → Zarr writer — what makes the radar tiles render
 #   prewarm      tile-pyramid pre-renderer — listens on aeroza.mrms.grids.new
-#                and uploads the full CONUS z=2..8 pyramid to Cloudflare R2
-#                (≈680 tiles per grid). Without this, tiles.aeroza.app 404s
-#                until the on-demand FastAPI write-through catches up grid
-#                by grid — too slow for the radar loop. Needs the four
+#                and uploads the complete CONUS z=0..6 pyramid to Cloudflare
+#                R2 (128 WebP tiles per grid). The map overzooms z6 at deeper
+#                camera zooms instead of requesting unbuilt z7+ objects.
+#                Needs the four
 #                ``AEROZA_R2_*`` env vars + ``AEROZA_NATS_URL`` pointed at
 #                a reachable NATS service to function. Without R2 creds the
 #                process warns once and idles (no crash-loop), letting the

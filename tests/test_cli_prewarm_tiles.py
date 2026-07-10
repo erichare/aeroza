@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from typing import Any
 
 import pytest
@@ -12,7 +13,11 @@ from aeroza.cli import prewarm_tiles
 from aeroza.ingest.mrms_zarr import MrmsGridLocator
 from aeroza.stream.subscriber import InMemoryMrmsGridSubscriber
 from aeroza.tiles.cache import TilePngCache
-from aeroza.tiles.prewarm import DEFAULT_PREWARM_FORMATS, DEFAULT_PREWARM_ZOOMS
+from aeroza.tiles.prewarm import (
+    DEFAULT_CATALOG_RECONCILE_INTERVAL_SECONDS,
+    DEFAULT_PREWARM_FORMATS,
+    DEFAULT_PREWARM_ZOOMS,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -21,6 +26,7 @@ def test_parser_defaults() -> None:
     args = prewarm_tiles.build_parser().parse_args([])
     assert tuple(args.zooms) == DEFAULT_PREWARM_ZOOMS
     assert tuple(args.formats) == DEFAULT_PREWARM_FORMATS
+    assert args.reconcile_interval == DEFAULT_CATALOG_RECONCILE_INTERVAL_SECONDS
     assert args.no_r2 is False
 
 
@@ -102,6 +108,41 @@ async def test_drive_runs_consumer_until_stopper_fires(
     assert captured["kwargs"]["formats"] == ("webp",)
 
 
+async def test_drive_propagates_consumer_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dead consumer must terminate the process so Railway can restart it."""
+
+    async def failing_consumer(**_kwargs: Any) -> None:
+        raise RuntimeError("latest pointer read failed")
+
+    monkeypatch.setattr(prewarm_tiles, "run_prewarm_consumer", failing_consumer)
+    monkeypatch.setattr(
+        prewarm_tiles,
+        "_install_signal_handlers",
+        lambda _stopper: None,
+    )
+
+    drive_task = asyncio.create_task(
+        prewarm_tiles._drive(
+            subscriber=InMemoryMrmsGridSubscriber(),
+            r2_client=None,
+            lru_cache=TilePngCache(),
+            zooms=(2,),
+            formats=("webp",),
+        )
+    )
+    try:
+        done, _pending = await asyncio.wait({drive_task}, timeout=0.1)
+        assert drive_task in done, "consumer failure left the service alive"
+        with pytest.raises(RuntimeError, match="latest pointer read failed"):
+            await drive_task
+    finally:
+        drive_task.cancel()
+        with suppress(asyncio.CancelledError, RuntimeError):
+            await drive_task
+
+
 async def test_run_falls_back_to_lru_when_r2_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -178,11 +219,21 @@ async def test_run_uses_r2_when_configured(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(prewarm_tiles, "_drive", fake_drive)
 
     args = prewarm_tiles.build_parser().parse_args([])
-    settings = type("S", (), {"env": "production", "nats_url": "nats://x"})()
+    settings = type(
+        "S",
+        (),
+        {
+            "env": "production",
+            "nats_url": "nats://x",
+            "database_url": "postgresql+asyncpg://aeroza:aeroza@localhost/aeroza",
+        },
+    )()
     rc = await prewarm_tiles._run(args=args, settings=settings)
     assert rc == 0
     assert captured["kwargs"]["r2_client"] is sentinel_r2
     assert captured["kwargs"]["lru_cache"] is None
+    assert callable(captured["kwargs"]["catalog_loader"])
+    assert captured["kwargs"]["reconcile_interval_s"] == DEFAULT_CATALOG_RECONCILE_INTERVAL_SECONDS
 
 
 async def test_run_no_r2_flag_skips_r2_even_when_configured(

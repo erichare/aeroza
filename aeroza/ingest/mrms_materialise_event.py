@@ -52,6 +52,7 @@ async def run_event_triggered_materialisation(
     level: str,
     batch_size: int = 8,
     publisher: MrmsGridPublisher | None = None,
+    materialise_lock: asyncio.Lock | None = None,
 ) -> None:
     """Long-running consumer: one tick per ``aeroza.mrms.files.new`` event.
 
@@ -59,6 +60,11 @@ async def run_event_triggered_materialisation(
     in-memory subscriber's ``close()``, or the surrounding task being
     cancelled). Per-event tick failures are logged but do **not** stop
     the loop — the same robustness rule as the interval scheduler.
+
+    ``materialise_lock`` is shared with the interval backstop by the CLI so
+    the two trigger paths cannot select and write the same pending grid at
+    once. Event-only callers may omit it because this consumer processes its
+    own stream sequentially.
 
     The triggering ``MrmsFile`` is logged for traceability but never
     fed into the tick directly: a ticked materialisation always queries
@@ -72,6 +78,18 @@ async def run_event_triggered_materialisation(
         level=level,
         batch_size=batch_size,
     )
+
+    async def tick() -> None:
+        await materialise_unmaterialised_once(
+            db=db,
+            s3_client=s3_client,
+            target_root=target_root,
+            product=product,
+            level=level,
+            batch_size=batch_size,
+            publisher=pub,
+        )
+
     try:
         async for file in subscriber.subscribe_new_files():
             log.debug(
@@ -81,15 +99,11 @@ async def run_event_triggered_materialisation(
                 level=file.level,
             )
             try:
-                await materialise_unmaterialised_once(
-                    db=db,
-                    s3_client=s3_client,
-                    target_root=target_root,
-                    product=product,
-                    level=level,
-                    batch_size=batch_size,
-                    publisher=pub,
-                )
+                if materialise_lock is None:
+                    await tick()
+                else:
+                    async with materialise_lock:
+                        await tick()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

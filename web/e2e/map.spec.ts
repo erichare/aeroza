@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 
+const RADAR_ORIGIN = "https://radar.test";
 const TRANSPARENT_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
   "base64",
@@ -150,7 +151,19 @@ test.describe("/map", () => {
         json: { type: "MrmsGridList", items },
       }),
     );
-    await page.route(/\/v1\/mrms\/tiles\//, (route) => {
+    await page.route(`${RADAR_ORIGIN}/latest.json`, (route) =>
+      route.fulfill({
+        contentType: "application/json",
+        json: {
+          fileKey: items[0]?.fileKey,
+          validAt: items[0]?.validAt,
+          product: items[0]?.product,
+          level: items[0]?.level,
+          completedFileKeys: items.map((item) => item.fileKey),
+        },
+      }),
+    );
+    await page.route(new RegExp(`^${RADAR_ORIGIN}/.+/\\d+/\\d+/\\d+\\.webp$`), (route) => {
       tileUrls.push(route.request().url());
       return route.fulfill({
         body: TRANSPARENT_PNG,
@@ -169,7 +182,10 @@ test.describe("/map", () => {
     await page.waitForTimeout(1_000);
 
     const requestedFileKeys = new Set(
-      tileUrls.map((url) => new URL(url).searchParams.get("fileKey") ?? "live"),
+      tileUrls.map((url) => {
+        const segments = new URL(url).pathname.split("/").filter(Boolean);
+        return segments.slice(0, -3).map(decodeURIComponent).join("/");
+      }),
     );
 
     expect(requestedFileKeys.size).toBeLessThanOrEqual(2);

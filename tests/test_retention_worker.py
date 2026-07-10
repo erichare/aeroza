@@ -95,6 +95,31 @@ def test_remove_zarr_paths_handles_empty_input() -> None:
 
 
 @pytest.mark.unit
+def test_remove_zarr_paths_deletes_all_versions_for_expired_source(tmp_path: Path) -> None:
+    """Retention removes superseded immutable siblings with the live version.
+
+    Old versions intentionally survive a catalog update so in-flight readers
+    cannot race an immediate delete. Once the source file itself expires, the
+    retention pass is the safe point to remove the entire version family.
+    """
+    legacy = tmp_path / "frame.zarr"
+    first = tmp_path / f"frame.version-{uuid.uuid4().hex}.zarr"
+    latest = tmp_path / f"frame.version-{uuid.uuid4().hex}.zarr"
+    unrelated = tmp_path / f"other.version-{uuid.uuid4().hex}.zarr"
+    for path in (legacy, first, latest, unrelated):
+        _make_zarr_dir(path)
+
+    result = _remove_zarr_paths([str(latest)])
+
+    assert result.deleted == 3
+    assert result.failed == 0
+    assert not legacy.exists()
+    assert not first.exists()
+    assert not latest.exists()
+    assert unrelated.exists()
+
+
+@pytest.mark.unit
 async def test_delete_r2_grids_noop_when_client_is_none() -> None:
     """R2 disabled (local dev / tests without env) is the happy default
     — the helper returns zeros without raising. Keeps the existing

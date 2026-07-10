@@ -34,9 +34,11 @@ NATS is **required** in production now: the `prewarm` worker (see
 `Procfile.railway`) subscribes to `aeroza.mrms.grids.new` and renders
 the CONUS tile pyramid into Cloudflare R2 — without a reachable NATS
 service the worker connects but never receives an event, and
-`tiles.aeroza.app` 404s every tile until the on-demand FastAPI
-write-through catches up grid-by-grid. Deploy a `nats:2-alpine` Railway
-service and point `AEROZA_NATS_URL` at its internal hostname.
+the low-latency prewarm trigger is unavailable. Deploy a `nats:2-alpine`
+Railway service and point `AEROZA_NATS_URL` at its internal hostname. A
+30-second database reconciliation backstop also retries the latest durable
+grid after a missed ephemeral event or publish failure; NATS remains the
+fast path and is used by the rest of the worker fleet.
 
 Cloudflare R2 is **required** for the tile CDN. The `prewarm` worker
 uploads every rendered tile under `{file_key}/{z}/{x}/{y}.webp`, and
@@ -50,8 +52,8 @@ no tile prewarming either.
 1. **Supabase project** — Postgres 16 + PostGIS, free tier.
 2. **Railway project** — one service from this repo's Dockerfile, one
    volume.
-3. **Vercel env var** — point `NEXT_PUBLIC_AEROZA_API_URL` at the
-   Railway URL.
+3. **Vercel env vars** — point `NEXT_PUBLIC_AEROZA_API_URL` at Railway
+   and `NEXT_PUBLIC_AEROZA_TILES_URL` at the R2 custom domain.
 
 Total cost: ~$5-15/mo on Railway depending on uptime + worker activity.
 Vercel hobby and Supabase free tier are $0.
@@ -160,7 +162,21 @@ that the frontend reads via a custom domain. Without R2, every tile on
    `tiles.aeroza.app` (or whatever subdomain you want). Cloudflare
    provisions an HTTPS endpoint that fronts the bucket with their
    global CDN. The frontend reads `tiles.aeroza.app/{fileKey}/{z}/{x}/{y}.webp`.
-3. **R2 → Manage R2 API Tokens → Create API token** →
+3. In the `aeroza.app` zone, open **Caching → Cache Rules** and create
+   one rule named `Radar R2 objects` with this custom expression:
+   ```text
+   (http.host eq "tiles.aeroza.app")
+   ```
+   Set **Cache eligibility** to `Eligible for cache`, **Edge TTL** to
+   `Use cache-control header if present, use default Cloudflare caching
+   behavior if not`, and **Browser TTL** to `Respect origin`. Under the
+   Edge TTL status-code settings, set exact statuses `404` and `410` to
+   `0 seconds / no-cache`, and `500–599` to `no-store`. This keeps immutable
+   WebPs and the 15-second `latest.json` pointer cacheable while preventing
+   Cloudflare's default
+   three-minute 404 cache from preserving a tile miss after the worker has
+   uploaded that object.
+4. **R2 → Manage R2 API Tokens → Create API token** →
    `aeroza-tiles-writer`, permissions `Object Read & Write`, specify
    `aeroza-tiles` as the only bucket. Save the four values it shows you:
    - **Access Key ID** → `AEROZA_R2_ACCESS_KEY_ID`
@@ -168,22 +184,31 @@ that the frontend reads via a custom domain. Without R2, every tile on
    - **Endpoint** (`https://<account>.r2.cloudflarestorage.com`) →
      `AEROZA_R2_ENDPOINT`
    - Bucket name (`aeroza-tiles`) → `AEROZA_R2_BUCKET`
-4. Drop them into the Railway service Variables panel (see step 2.4
+5. Drop them into the Railway service Variables panel (see step 2.4
    above), redeploy, and check the prewarm worker logs for
    `tiles.prewarm.consumer.start … target=r2`. The first new MRMS grid
-   after that should populate ≈680 tiles in R2 within ~30 seconds.
+   after that should populate exactly 128 WebP tiles (z0–z6). The worker
+   advances `latest.json` only after all 128 are present with zero failures.
+   Its `completedFileKeys` list names the exact frames safe for animation;
+   the map overzooms the completed z6 tiles at deeper camera zooms.
 
-Backfill seed (after first deploy): see `scripts/backfill-prewarm.py`
-— a one-shot script that walks the pyramid for the N most-recent
-fileKeys so the CDN is hot the moment the frontend starts polling.
+Backfill tile bytes (after first deploy): see `scripts/backfill-prewarm.py`
+— a one-shot script that walks the pyramid for the N most-recent fileKeys.
+It intentionally does not edit `latest.json`; follow the script's documented
+pointer reset and oldest-to-newest event replay only during a maintenance
+window if those historical keys must immediately enter the animation loop.
 
-## 3. Vercel: point the web frontend at the Railway API
+## 3. Vercel: point the web frontend at the API and static radar tiles
 
 1. Vercel project settings → **Environment variables**.
-2. Add `NEXT_PUBLIC_AEROZA_API_URL` = `https://YOUR-RAILWAY-DOMAIN`
-   for **all environments** (Production, Preview, Development).
-3. **Redeploy** the latest commit so the new env var bakes into the
-   client bundle (`NEXT_PUBLIC_*` is read at build time).
+2. Add both variables for **all environments** (Production, Preview,
+   Development):
+   - `NEXT_PUBLIC_AEROZA_API_URL` = `https://YOUR-RAILWAY-DOMAIN`
+   - `NEXT_PUBLIC_AEROZA_TILES_URL` = `https://tiles.aeroza.app`
+3. **Redeploy** the latest commit so the new env vars bake into the
+   client bundle (`NEXT_PUBLIC_*` is read at build time). Without the tiles
+   variable, the browser falls back to the legacy per-tile API route and does
+   not receive the static R2/CDN performance fix.
 
 ## 4. Seed a few featured events so visitors see content
 

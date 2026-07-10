@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -23,6 +24,8 @@ from aeroza.stream.subscriber import InMemoryMrmsGridSubscriber
 from aeroza.tiles.cache import CacheKey, TilePngCache
 from aeroza.tiles.prewarm import (
     CONUS_BBOX,
+    DEFAULT_PREWARM_ZOOMS,
+    PrewarmStats,
     _LatestGridMailbox,
     conus_tile_coords,
     prewarm_tiles_for_grid,
@@ -108,6 +111,12 @@ def test_conus_bbox_anchored_to_continental_extent() -> None:
     # Continental US sits inside the standard MapLibre default bounds.
     assert lng_w >= -125.0
     assert lng_e <= -66.0
+
+
+def test_default_prewarm_zooms_include_low_resolution_world_tiles() -> None:
+    """The static source advertises coverage below z2, so the default
+    pyramid must materialise those inexpensive ancestor tiles as well."""
+    assert {0, 1}.issubset(DEFAULT_PREWARM_ZOOMS)
 
 
 async def test_prewarm_populates_cache_for_every_zoom_format(tmp_path: Path) -> None:
@@ -204,6 +213,67 @@ async def test_prewarm_uploads_to_r2_when_client_supplied(tmp_path: Path) -> Non
         assert z == 4
         assert fmt == "webp"
         assert nbytes > 0
+
+
+async def test_prewarm_runs_tile_pipelines_with_bounded_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A grid should make forward progress on multiple tiles at once while
+    respecting the shared concurrency limit across render and upload work."""
+    concurrency_limit = 2
+    set_render_semaphore(asyncio.Semaphore(concurrency_limit))
+
+    render_lock = threading.Lock()
+    active_renderers = 0
+    max_renderers = 0
+
+    def slow_render(_grid: object, **_kwargs: object) -> bytes:
+        nonlocal active_renderers, max_renderers
+        with render_lock:
+            active_renderers += 1
+            max_renderers = max(max_renderers, active_renderers)
+        try:
+            time.sleep(0.03)
+            return b"tile"
+        finally:
+            with render_lock:
+                active_renderers -= 1
+
+    class _SlowR2:
+        def __init__(self) -> None:
+            self.active_uploads = 0
+            self.max_uploads = 0
+
+        async def object_exists(self, **_kwargs: object) -> bool:
+            return False
+
+        async def put_tile(self, **_kwargs: object) -> None:
+            self.active_uploads += 1
+            self.max_uploads = max(self.max_uploads, self.active_uploads)
+            try:
+                await asyncio.sleep(0.03)
+            finally:
+                self.active_uploads -= 1
+
+    monkeypatch.setattr(prewarm_module, "load_grid", lambda *_args: object())
+    monkeypatch.setattr(prewarm_module, "render_tile_from_loaded_grid", slow_render)
+    fake_r2 = _SlowR2()
+
+    stats = await prewarm_tiles_for_grid(
+        _locator("unused.zarr"),
+        r2_client=fake_r2,  # type: ignore[arg-type]
+        lru_cache=None,
+        zooms=(4,),
+        formats=("webp",),
+    )
+
+    assert stats == PrewarmStats(
+        rendered=len(conus_tile_coords(4)),
+        failed=0,
+        skipped_existing=0,
+    )
+    assert 1 < max_renderers <= concurrency_limit
+    assert 1 < fake_r2.max_uploads <= concurrency_limit
 
 
 async def test_prewarm_skips_r2_objects_that_already_exist(tmp_path: Path) -> None:
@@ -524,7 +594,13 @@ class _PointerRecordingR2:
         return False
 
     async def put_latest_pointer(
-        self, *, file_key: str, valid_at: str, product: str, level: str
+        self,
+        *,
+        file_key: str,
+        valid_at: str,
+        product: str,
+        level: str,
+        completed_file_keys: object = (),
     ) -> None:
         self.pointer_calls.append(
             {"file_key": file_key, "valid_at": valid_at, "product": product, "level": level}
@@ -571,6 +647,58 @@ async def test_consumer_publishes_latest_pointer_after_grid(tmp_path: Path) -> N
         consumer.cancel()
         with suppress(asyncio.CancelledError):
             await consumer
+
+
+@pytest.mark.parametrize(
+    ("stats",),
+    [
+        pytest.param(
+            PrewarmStats(
+                rendered=len(conus_tile_coords(4)) - 1,
+                failed=0,
+                skipped_existing=0,
+            ),
+            id="incomplete",
+        ),
+        pytest.param(
+            PrewarmStats(
+                rendered=len(conus_tile_coords(4)) - 1,
+                failed=1,
+                skipped_existing=0,
+            ),
+            id="failed-tile",
+        ),
+    ],
+)
+async def test_consumer_does_not_publish_latest_pointer_for_incomplete_pyramid(
+    stats: PrewarmStats,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live pointer must remain on the last known-good grid unless every
+    expected tile is present and no tile failed during this prewarm pass."""
+
+    async def fake_prewarm(*_args: object, **_kwargs: object) -> PrewarmStats:
+        return stats
+
+    monkeypatch.setattr(prewarm_module, "prewarm_tiles_for_grid", fake_prewarm)
+    fake_r2 = _PointerRecordingR2()
+    subscriber = InMemoryMrmsGridSubscriber()
+    consumer = asyncio.create_task(
+        run_prewarm_consumer(
+            subscriber=subscriber,
+            r2_client=fake_r2,  # type: ignore[arg-type]
+            lru_cache=None,
+            zooms=(4,),
+            formats=("webp",),
+        )
+    )
+
+    await subscriber.wait_for_subscriber_count(1, timeout=1.0)
+    await subscriber.push(_mrms_locator("unused.zarr"))
+    await subscriber.close()
+    await asyncio.wait_for(consumer, timeout=1.0)
+
+    assert fake_r2.pointer_calls == []
 
 
 async def test_consumer_skips_pointer_for_unparseable_key(tmp_path: Path) -> None:

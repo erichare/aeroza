@@ -20,6 +20,7 @@ import xarray as xr
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aeroza.ingest import mrms_materialise_poll
 from aeroza.ingest.mrms import MrmsFile
 from aeroza.ingest.mrms_grids_models import MrmsGridRow
 from aeroza.ingest.mrms_grids_store import find_unmaterialised_files, upsert_mrms_grid
@@ -41,6 +42,7 @@ def _file(
     valid_at: datetime | None = None,
     product: str = PRODUCT,
     level: str = LEVEL,
+    etag: str | None = "v1",
 ) -> MrmsFile:
     key = f"CONUS/{product}_{level}/20260501/MRMS_{product}_{level}_20260501-{suffix}.grib2.gz"
     return MrmsFile(
@@ -49,7 +51,7 @@ def _file(
         level=level,
         valid_at=valid_at or datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
         size_bytes=10_000,
-        etag="v1",
+        etag=etag,
     )
 
 
@@ -65,9 +67,9 @@ def _locator(file_key: str, *, zarr_uri: str = "/var/data/x.zarr") -> MrmsGridLo
     )
 
 
-def _synthetic_da() -> xr.DataArray:
+def _synthetic_da(*, scale: float = 1.0) -> xr.DataArray:
     return xr.DataArray(
-        np.arange(20, dtype=np.float32).reshape(4, 5),
+        np.arange(20, dtype=np.float32).reshape(4, 5) * scale,
         dims=("latitude", "longitude"),
         name="reflectivity",
     )
@@ -309,6 +311,70 @@ async def test_publishes_one_event_per_materialised_grid(
         )
 
     assert set(publisher.published_keys) == {a.key, b.key}
+
+
+async def test_does_not_publish_when_catalog_upsert_is_unchanged(
+    integration_db: Database,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale candidate scan must not turn a no-op upsert into a duplicate event.
+
+    Interval and event ticks can both select a file before either commits.  The
+    second writer may therefore reach the upsert after the first has already
+    persisted the identical locator.  Simulate that stale scan directly and
+    require the publisher to follow the catalog's affected/no-op result.
+    """
+    f = _file(suffix="120000")
+    await _seed_files(integration_db, f)
+
+    download, decode = _patch_download_and_decode()
+    with download, decode:
+        await materialise_unmaterialised_once(
+            db=integration_db,
+            s3_client=object(),
+            target_root=tmp_path,
+            product=PRODUCT,
+            level=LEVEL,
+        )
+
+    async with integration_db.sessionmaker() as session:
+        published = (await session.execute(select(MrmsGridRow))).scalar_one()
+        published_uri = published.zarr_uri
+    published_paths = set(tmp_path.rglob("*.zarr"))
+
+    async def stale_candidate_scan(*_args: Any, **_kwargs: Any) -> tuple[MrmsFile, ...]:
+        return (f,)
+
+    monkeypatch.setattr(
+        mrms_materialise_poll,
+        "find_unmaterialised_files",
+        stale_candidate_scan,
+    )
+    publisher = InMemoryMrmsGridPublisher()
+    # Different in-memory bytes with identical locator metadata still use the
+    # same immutable source identity. The candidate URI alone must not replace
+    # the published version.
+    download, decode = _patch_download_and_decode(da=_synthetic_da(scale=10.0))
+    with download, decode:
+        await materialise_unmaterialised_once(
+            db=integration_db,
+            s3_client=object(),
+            target_root=tmp_path,
+            product=PRODUCT,
+            level=LEVEL,
+            publisher=publisher,
+        )
+
+    assert publisher.published_keys == ()
+    assert set(tmp_path.rglob("*.zarr")) == published_paths
+    async with integration_db.sessionmaker() as session:
+        unchanged = (await session.execute(select(MrmsGridRow))).scalar_one()
+    assert unchanged.zarr_uri == published_uri
+    np.testing.assert_array_equal(
+        xr.open_zarr(published_uri)["reflectivity"].values,
+        _synthetic_da(scale=1.0).values,
+    )
 
 
 async def test_does_not_publish_when_decode_fails(integration_db: Database, tmp_path: Path) -> None:

@@ -49,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from aeroza.ingest.mrms_grids_models import MrmsGridRow
 from aeroza.ingest.mrms_models import MrmsFileRow
+from aeroza.ingest.mrms_zarr import zarr_version_family_paths
 from aeroza.ingest.nws_alerts_models import NwsAlertRow
 from aeroza.nowcast.models import NowcastRow
 from aeroza.shared.db import Database
@@ -324,17 +325,24 @@ def _remove_zarr_paths(paths: Sequence[str]) -> _FsResult:
     """
     deleted = 0
     failed = 0
+    seen: set[Path] = set()
     for raw_path in paths:
-        path = Path(raw_path)
-        if not path.exists():
-            deleted += 1
-            continue
-        try:
-            shutil.rmtree(path)
-            deleted += 1
-        except OSError as exc:
-            failed += 1
-            log.warning("retention.zarr.remove_failed", path=str(path), error=str(exc))
+        # A grid row references only its latest immutable version. Older
+        # siblings remain intentionally readable after catalog updates; once
+        # the source row has been committed-gone, remove the full family.
+        for path in zarr_version_family_paths(raw_path):
+            if path in seen:
+                continue
+            seen.add(path)
+            if not path.exists():
+                deleted += 1
+                continue
+            try:
+                shutil.rmtree(path)
+                deleted += 1
+            except OSError as exc:
+                failed += 1
+                log.warning("retention.zarr.remove_failed", path=str(path), error=str(exc))
     return _FsResult(deleted=deleted, failed=failed)
 
 

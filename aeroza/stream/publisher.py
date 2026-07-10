@@ -117,10 +117,9 @@ class InMemoryMrmsFilePublisher:
 class MrmsGridPublisher(Protocol):
     """Emits one event per newly-materialised MRMS grid.
 
-    The semantic is "first time this file_key has been turned into a Zarr
-    store" — re-materialisations of an updated source file do not produce
-    a new event (mirrors the file-catalog publisher's "newly-discovered"
-    semantic).
+    The semantic is "this file_key's catalog locator was inserted or materially
+    changed". Identical re-materialisations are no-ops and do not emit a
+    duplicate event.
     """
 
     async def publish_new_grid(
