@@ -10,5 +10,10 @@
   "scripts": {
     "typecheck": "npm run --workspaces typecheck --if-present",
     "test": "npm run --workspaces test --if-present"
+  },
+  "overrides": {
+    "next": {
+      "sharp": "0.35.3"
+    }
   }
 }
