@@ -26,7 +26,7 @@ dependencies = [
     "httpx[http2]>=0.27",
     "structlog>=24.4",
     # ES256 signing of APNs provider tokens from the .p8 key.
-    "cryptography>=48.0.1",
+    "cryptography>=50.0.0",
 ]
 
 [project.optional-dependencies]
