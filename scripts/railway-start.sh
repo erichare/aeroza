@@ -23,5 +23,16 @@ cd /app
 echo "[boot] applying database migrations…"
 alembic upgrade head
 
+# AEROZA_PROCESSES optionally restricts which Procfile entries run, e.g.
+# "api alerts mrms webhooks" for the Railway core service once the heavy
+# batch workers (materialise/nowcast/prewarm/verify/retention) run off
+# Railway via docker-compose.workers.yml. Unset = full Procfile (the
+# single-container layout).
+if [ -n "${AEROZA_PROCESSES:-}" ]; then
+  echo "[boot] starting subset via honcho: ${AEROZA_PROCESSES}"
+  # shellcheck disable=SC2086 # intentional word-splitting of the proc list
+  exec honcho -f Procfile.railway start ${AEROZA_PROCESSES}
+fi
+
 echo "[boot] starting api + workers via honcho…"
 exec honcho -f Procfile.railway start

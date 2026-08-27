@@ -27,6 +27,7 @@ MANIFEST
 venv/
 env/
 .env
+.env.workers
 .env.local
 .env.*.local
 .python-version

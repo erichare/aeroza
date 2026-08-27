@@ -1,0 +1,40 @@
+# Local "compute" half of the aeroza Railway split.
+#
+# Railway runs the always-on core (api, alerts, mrms, webhooks) — see the
+# startCommand override on the @aeroza/sdk service. This stack runs the
+# heavy, RAM-hungry batch workers on a home machine instead of paying
+# Railway for ~1.3 GB of 24/7 Python heaps:
+#
+#   materialise  GRIB → Zarr writer (writes to the local aeroza-workers-data
+#                volume; production map tiles reach clients via R2/prewarm,
+#                not via the Railway volume, so local disk is sufficient)
+#   nowcast      pysteps persistence forecaster
+#   prewarm      tile-pyramid renderer → uploads to Cloudflare R2
+#   verify       forecast calibration scoring
+#   retention    disk + DB GC (AEROZA_MRMS_RETENTION_HOURS)
+#
+# All five talk to Railway's NATS over its public TCP proxy (auth required
+# since 2026-08-27) and to Supabase directly, so they work from anywhere.
+#
+# Secrets live in .env.workers (gitignored), pulled from the Railway
+# @aeroza/sdk service variables. Recreate it with:
+#   scripts/pull-worker-env.sh
+#
+# Caveat: this machine sleeping stops the radar data pipeline. The Railway
+# core keeps serving the API + alerts regardless; materialise backfills on
+# restart.
+
+services:
+  workers:
+    build: .
+    env_file: .env.workers
+    volumes:
+      - aeroza-workers-data:/app/data
+    # Override the image's CMD (railway-start.sh runs migrations + the full
+    # Procfile). Migrations belong to the Railway side; here we run only the
+    # compute processes.
+    command: ["honcho", "-f", "Procfile.railway", "start", "materialise", "nowcast", "prewarm", "verify", "retention"]
+    restart: unless-stopped
+
+volumes:
+  aeroza-workers-data:
