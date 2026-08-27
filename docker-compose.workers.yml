@@ -35,6 +35,11 @@ services:
     # compute processes.
     command: ["honcho", "-f", "Procfile.railway", "start", "materialise", "nowcast", "prewarm", "verify", "retention"]
     restart: unless-stopped
+    # The image's HEALTHCHECK probes :8000/health, which only exists in the
+    # Railway core service (the api process isn't run here) — without this
+    # the container is permanently marked "unhealthy".
+    healthcheck:
+      disable: true
 
 volumes:
   aeroza-workers-data:
